@@ -57,7 +57,16 @@
   .st-done { background: #e9f9f1; color: #12744e; }
   .st-running { background: var(--blue-100); color: var(--blue-600); }
   .st-failed { background: #fdeef1; color: #9d2235; }
-  .st-queued { background: #fff8e8; color: #8a5a00; }
+  .st-queued, .st-waiting { background: #fff8e8; color: #8a5a00; }
+  .st-expired, .st-unknown { background: #f1f3f9; color: var(--muted); }
+  .upload-hint, .conn-hint {
+    margin-top: 10px; font-size: .8rem; line-height: 1.55;
+    border-radius: 12px; padding: 8px 12px; word-break: break-all;
+  }
+  .upload-hint[hidden], .conn-hint[hidden] { display: none; }
+  .upload-hint.is-info { background: var(--blue-100); color: var(--ink-2); }
+  .upload-hint.is-error { background: #fdeef1; color: #9d2235; font-weight: 600; }
+  .conn-hint { background: #fff8e8; color: #8a5a00; font-weight: 600; }
   .out-link {
     display: flex; align-items: center; gap: 10px; padding: 12px 14px;
     border-radius: 14px; background: var(--surface-2); border: 1px solid var(--line);
@@ -93,10 +102,11 @@
       <div class="drop-zone" id="drop-zone">
         <i class="bi bi-cloud-arrow-up"></i>
         <div class="dz-title">点击选择，或把文件拖到这里</div>
-        <div class="dz-sub">支持 PDF / PNG / JPG / TIFF / BMP，单文件 ≤ 80MB，可多选</div>
+        <div class="dz-sub">支持 PDF / PNG / JPG / TIFF / BMP，单文件 ≤ 80MB、单次合计 ≤ 100MB，可多选</div>
         <input type="file" id="file-input" name="files" multiple accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff,.bmp" hidden>
       </div>
       <div class="file-list" id="file-list"></div>
+      <div class="upload-hint" id="upload-hint" hidden></div>
 
       <div class="opt-row">
         <div>
@@ -157,6 +167,7 @@
         <span class="badge-status st-queued" id="status-badge">待开始</span>
       </div>
       <div class="jmeta" style="color:var(--muted);font-size:.8rem;" id="status-meta">上传文件后自动开始</div>
+      <div class="conn-hint" id="conn-hint" hidden></div>
 
       <div class="progress-wrap mt-3">
         <div class="progress-bar-mod"><span id="progress-bar"></span></div>
@@ -172,6 +183,8 @@
     </div>
 
     {% if jobs %}
+    {% set JOB_LABEL = {'queued': '排队', 'waiting': '排队', 'running': '进行中', 'done': '完成', 'failed': '失败', 'error': '失败'} %}
+    {% set JOB_CLASS = {'queued': 'st-queued', 'waiting': 'st-waiting', 'running': 'st-running', 'done': 'st-done', 'failed': 'st-failed', 'error': 'st-failed'} %}
     <div class="soft-card mt-3">
       <h3 class="card-title-mod mb-3">最近任务</h3>
       <div class="job-list">
@@ -181,8 +194,8 @@
             <div class="jid">{{ j.id }}</div>
             <div class="jmeta">{{ j.created }} · {{ j.model }}{% if j.mock %} · 演练{% endif %} · {{ j.outputs|length }} 个产物</div>
           </div>
-          <span class="badge-status st-{{ j.status }} ms-auto">
-            {% if j.status == 'done' %}完成{% elif j.status == 'running' %}进行中{% elif j.status == 'failed' %}失败{% else %}排队{% endif %}
+          <span class="badge-status {{ JOB_CLASS.get(j.status, 'st-unknown') }} ms-auto">
+            {{ JOB_LABEL.get(j.status, '未知状态') }}
           </span>
         </a>
         {% endfor %}
@@ -196,17 +209,43 @@
 {% block scripts %}
 <script>
 (function () {
-  const state = { files: [], jobId: {{ (job or '')|tojson }}, timer: null };
+  const state = { files: [], jobId: {{ (job or '')|tojson }}, timer: null, stopped: false, failures: 0, uploading: false };
+
+  // 后端口径：单文件 80MB（pdf_translate_jobs.MAX_FILE_BYTES）、整个请求 100MB（MAX_CONTENT_LENGTH）。
+  // 请求体还含 multipart 边界与表单字段，留 256KB 余量，避免卡在 100MB 边界上被服务端 413。
+  const LIMITS = { file: 80 * 1024 * 1024, request: 100 * 1024 * 1024, overhead: 256 * 1024 };
 
   // ---------- 文件选择 ----------
   const dz = document.getElementById('drop-zone');
   const input = document.getElementById('file-input');
   const list = document.getElementById('file-list');
   const form = document.getElementById('pt-form');
+  const hint = document.getElementById('upload-hint');
+
+  function showHint(msg, kind) {
+    hint.textContent = msg;
+    hint.className = 'upload-hint ' + (kind === 'error' ? 'is-error' : 'is-info');
+    hint.hidden = !msg;
+  }
 
   function fmtSize(n) {
     if (n > 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
     return Math.max(1, Math.round(n / 1024)) + ' KB';
+  }
+
+  function totalSize() {
+    return state.files.reduce((s, f) => s + f.size, 0);
+  }
+
+  // 双口径校验：单文件在选择时就拦，合计在这里拦。返回 true 表示可以提交。
+  function checkTotal() {
+    const total = totalSize();
+    if (total + LIMITS.overhead > LIMITS.request) {
+      showHint(`已选 ${state.files.length} 个文件，合计 ${fmtSize(total)}，超过单次上传上限 100MB（已扣除表单开销），请移除部分文件后重试`, 'error');
+      return false;
+    }
+    if (state.files.length) showHint(`已选 ${state.files.length} 个文件，合计 ${fmtSize(total)}`, 'info');
+    return true;
   }
 
   function renderFiles() {
@@ -225,7 +264,7 @@
       rm.type = 'button';
       rm.className = 'rm';
       rm.innerHTML = '<i class="bi bi-x-lg"></i>';
-      rm.onclick = () => { state.files.splice(i, 1); renderFiles(); };
+      rm.onclick = () => { state.files.splice(i, 1); renderFiles(); checkTotal(); };
       row.append(icon, name, size, rm);
       list.appendChild(row);
     });
@@ -233,15 +272,29 @@
     const dt = new DataTransfer();
     state.files.forEach(f => dt.items.add(f));
     input.files = dt.files;
+    if (!state.files.length) showHint('', 'info');
   }
 
   function addFiles(fileList) {
+    const rejected = [];
     Array.from(fileList).forEach(f => {
-      if (!/\.(pdf|png|jpe?g|tiff?|bmp)$/i.test(f.name)) return;
-      if (f.size > 80 * 1024 * 1024) { alert(f.name + ' 超过 80MB'); return; }
-      state.files.push(f);
+      if (!/\.(pdf|png|jpe?g|tiff?|bmp)$/i.test(f.name)) {
+        rejected.push(`${f.name}：不支持的类型`);
+        return;
+      }
+      if (f.size > LIMITS.file) {
+        rejected.push(`${f.name}：文件过大（${fmtSize(f.size)}，上限 80MB）`);
+        return;
+      }
+      const dup = state.files.some(x => x.name === f.name && x.size === f.size && x.lastModified === f.lastModified);
+      if (!dup) state.files.push(f);
     });
     renderFiles();
+    if (rejected.length) {
+      showHint('未加入：' + rejected.join('；'), 'error');
+    } else {
+      checkTotal();
+    }
   }
 
   dz.addEventListener('click', () => input.click());
@@ -255,28 +308,72 @@
   dz.addEventListener('drop', e => addFiles(e.dataTransfer.files));
 
   const submitBtn = document.getElementById('submit-btn');
-  form.addEventListener('submit', (e) => {
+  const submitLabel = submitBtn.innerHTML;
+
+  // 走 fetch + FormData：普通表单 POST 遇 413/错误会整页跳到 error.html，已选文件与提示就丢了。
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (state.uploading) return;
     if (!state.files.length) {
-      e.preventDefault();
-      alert('请先选择要翻译的文件');
+      showHint('请先选择要翻译的文件', 'error');
       return;
     }
+    if (!checkTotal()) return;
+
+    const fd = new FormData(form);
+    fd.delete('files');                                   // 用校验过的列表重建，name 保持原文件名
+    state.files.forEach(f => fd.append('files', f, f.name));
+
+    state.uploading = true;
     submitBtn.disabled = true;
-    submitBtn.innerHTML = '<i class="bi bi-hourglass-split"></i> 上传中…';
+    submitBtn.innerHTML = '<i class="bi bi-hourglass-split"></i> 上传中，请勿关闭页面…';
+    try {
+      const r = await fetch(form.action, { method: 'POST', body: fd });
+      if (r.status === 413) {
+        // 服务端总上限（100MB）或流式落盘时的单文件上限（80MB）都会落到这里
+        showHint('文件过大：服务器拒绝接收（单文件上限 80MB / 单次合计上限 100MB）。已选文件已保留，移除个别文件后可重试。', 'error');
+        return;
+      }
+      if (!r.ok) {
+        showHint(`上传失败（HTTP ${r.status}），请稍后重试；已选文件已保留。`, 'error');
+        return;
+      }
+      const finalUrl = new URL(r.url, location.origin);
+      const jobId = finalUrl.searchParams.get('job');
+      if (jobId) { location.href = finalUrl.href; return; }
+      // 200 但不是任务页：后端用 flash 渲染了错误（模型配置/页码等），抽取文案就地显示
+      const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+      const alertEl = doc.querySelector('.alert');
+      showHint(alertEl ? alertEl.textContent.trim() : '提交未被受理，请检查文件与页码设置；已选文件已保留。', 'error');
+    } catch (err) {
+      // 请求体过大时服务端可能直接断开连接，fetch 以网络错误结束
+      showHint('上传中断：连接被重置，可能是文件超出服务器上限（单文件 80MB / 合计 100MB）。已选文件已保留。', 'error');
+    } finally {
+      state.uploading = false;
+      submitBtn.disabled = false;
+      submitBtn.innerHTML = submitLabel;
+    }
   });
 
   // ---------- 任务状态轮询 ----------
   const badge = document.getElementById('status-badge');
   const meta = document.getElementById('status-meta');
+  const connHint = document.getElementById('conn-hint');
   const bar = document.getElementById('progress-bar');
   const ptxt = document.getElementById('progress-text');
   const ppct = document.getElementById('progress-pct');
   const logBox = document.getElementById('log-box');
   const outputs = document.getElementById('outputs');
 
-  const LABEL = { queued: '排队', running: '进行中', done: '完成', failed: '失败' };
+  const POLL_FAST = 1500;
+  const BACKOFF = [1500, 3000, 6000, 12000, 15000];   // 第 n 次失败后的等待，上限 15s
+  const LABEL = { queued: '排队', waiting: '排队', running: '进行中', done: '完成', failed: '失败', error: '失败' };
+  const ST_CLASS = { queued: 'st-queued', waiting: 'st-waiting', running: 'st-running', done: 'st-done', failed: 'st-failed', error: 'st-failed' };
 
-  function badgeClass(s) { return 'badge-status st-' + s; }
+  function setBadge(text, cls) {
+    badge.className = 'badge-status ' + cls;
+    badge.textContent = text;
+  }
 
   function renderOut(job) {
     outputs.innerHTML = '';
@@ -298,38 +395,90 @@
     });
   }
 
-  function poll(jobId) {
-    fetch('/pdf_translate/status/' + jobId)
-      .then(r => r.json())
-      .then(job => {
-        if (job.error && job.status === undefined) return;
-        badge.className = badgeClass(job.status);
-        badge.textContent = LABEL[job.status] || job.status;
-        meta.textContent = `${job.model}${job.mock ? ' · 演练' : ''} · 已用时 ${job.elapsed}s`;
-        bar.style.width = job.progress + '%';
-        ppct.textContent = job.progress + '%';
-        ptxt.textContent = `${job.done_pages} / ${job.total_pages} 页`;
-        logBox.textContent = (job.logs || []).join('\n');
-        logBox.scrollTop = logBox.scrollHeight;
-        renderOut(job);
-        if (job.error) {
-          const err = document.createElement('div');
-          err.className = 'alert alert-danger mt-3 mb-0';
-          err.textContent = job.error;
-          outputs.appendChild(err);
-        }
-        if (job.status === 'done' || job.status === 'failed') {
-          clearInterval(state.timer);
-          state.timer = null;
-        }
-      })
-      .catch(() => {});
+  function renderJob(job) {
+    setBadge(LABEL[job.status] || '未知状态', ST_CLASS[job.status] || 'st-unknown');
+    meta.textContent = `${job.model}${job.mock ? ' · 演练' : ''} · 已用时 ${job.elapsed}s`;
+    bar.style.width = job.progress + '%';
+    ppct.textContent = job.progress + '%';
+    ptxt.textContent = `${job.done_pages} / ${job.total_pages} 页`;
+    logBox.textContent = (job.logs || []).join('\n');
+    logBox.scrollTop = logBox.scrollHeight;
+    renderOut(job);
+    if (job.error) {
+      const err = document.createElement('div');
+      err.className = 'alert alert-danger mt-3 mb-0';
+      err.textContent = job.error;
+      outputs.appendChild(err);
+    }
   }
 
-  if (state.jobId) {
-    poll(state.jobId);
-    state.timer = setInterval(() => poll(state.jobId), 1500);
+  function stopPolling() {
+    state.stopped = true;
+    if (state.timer) { clearTimeout(state.timer); state.timer = null; }
   }
+
+  // 单一定时器：先清旧的再排新的，避免并发起多个 interval
+  function schedule(delay) {
+    if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+    if (state.stopped || document.hidden) return;
+    state.timer = setTimeout(tick, delay);
+  }
+
+  function onExpired() {
+    stopPolling();
+    connHint.hidden = true;
+    setBadge('任务已过期', 'st-expired');
+    meta.textContent = '任务不存在或已被清理（服务重启后任务列表会清空）';
+    const hasRecent = !!document.querySelector('.job-row');
+    const note = document.createElement('div');
+    note.className = 'alert alert-warning mt-3 mb-0';
+    note.textContent = hasRecent
+      ? '任务已过期：可在下方「最近任务」里重新打开，或重新上传文件。'
+      : '任务已过期：本页已无可用任务，请重新上传文件。';
+    outputs.appendChild(note);
+  }
+
+  function onTransient() {
+    state.failures += 1;
+    const delay = BACKOFF[Math.min(state.failures - 1, BACKOFF.length - 1)];
+    connHint.textContent = `连接中断，重试中（第 ${state.failures} 次，${(delay / 1000).toFixed(1)} 秒后重试）`;
+    connHint.hidden = false;
+    schedule(delay);
+  }
+
+  async function tick() {
+    state.timer = null;
+    if (state.stopped || document.hidden) return;
+    let job;
+    try {
+      const r = await fetch('/pdf_translate/status/' + encodeURIComponent(state.jobId), { cache: 'no-store' });
+      if (r.status === 404) { onExpired(); return; }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      job = await r.json();
+      if (!job || typeof job.status !== 'string') throw new Error('bad payload');
+    } catch (err) {
+      onTransient();
+      return;
+    }
+    // 成功：清掉断连提示并把节奏复位到 1.5s
+    state.failures = 0;
+    connHint.hidden = true;
+    renderJob(job);
+    if (job.status === 'done' || job.status === 'failed' || job.status === 'error') { stopPolling(); return; }
+    schedule(POLL_FAST);
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!state.jobId || state.stopped) return;
+    if (document.hidden) {
+      if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+      return;
+    }
+    state.failures = 0;          // 回前台立刻补一次并复位节奏
+    schedule(0);                 // 经 schedule 先清掉在途定时器，避免起出第二条轮询链
+  });
+
+  if (state.jobId) tick();
 })();
 </script>
 {% endblock %}

@@ -27,14 +27,22 @@ def _norm(text: str) -> str:
     return re.sub(r'\s+', ' ', text).strip()
 
 
-def page_lines(path: Path, index: int) -> list[dict]:
-    """取出某一页文本层的行（带归一化坐标）。index 从 1 开始。"""
+def page_lines(path: Path, index: int, doc=None) -> list[dict]:
+    """取出某一页文本层的行（带归一化坐标）。index 从 1 开始。
+
+    doc：可传入已打开的文档复用；不传则自己开、自己关。
+    """
     lines: list[dict] = []
     try:
-        with pymupdf.open(path) as doc:
+        if doc is not None:
             page = doc[index - 1]
             width, height = page.rect.width, page.rect.height
             data = page.get_text('dict')
+        else:
+            with pymupdf.open(path) as own:
+                page = own[index - 1]
+                width, height = page.rect.width, page.rect.height
+                data = page.get_text('dict')
     except Exception:  # noqa: BLE001
         return []
 

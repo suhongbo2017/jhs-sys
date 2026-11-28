@@ -16,17 +16,19 @@ class ProcessDeliveryDataTest(unittest.TestCase):
 
     def test_all_bill_numbers_miss_returns_none(self):
         """全部未命中时不能 pd.concat([]) 抛 ValueError（AGENTS §12-4）。"""
-        with patch.object(server_connect, 'query_SEord', return_value=pd.DataFrame()):
+        with support.patch_connection(), \
+             patch.object(server_connect, 'query_SEord', return_value=pd.DataFrame()):
             self.assertEqual(new_main.process_delivery_data('JHS0001/JHS0002', 1), (None, None))
 
     def test_partial_hit_returns_only_hit_rows(self):
         hit = support.sample_entry_df(1)
         empty = pd.DataFrame()
 
-        def fake_query(bill_no, code_name):
+        def fake_query(bill_no, code_name, conn=None):
             return hit if bill_no == 'JHS0002' else empty
 
-        with patch.object(server_connect, 'query_SEord', side_effect=fake_query):
+        with support.patch_connection(), \
+             patch.object(server_connect, 'query_SEord', side_effect=fake_query):
             df, seout_id = new_main.process_delivery_data('jhs0001/jhs0002', 1)
 
         self.assertIsNotNone(df)
@@ -35,8 +37,9 @@ class ProcessDeliveryDataTest(unittest.TestCase):
         self.assertIn('物料名称', df.columns)
 
     def test_multiple_hits_are_concatenated(self):
-        with patch.object(server_connect, 'query_SEord',
-                          side_effect=lambda bill_no, cn: support.sample_entry_df(cn)):
+        with support.patch_connection(), \
+             patch.object(server_connect, 'query_SEord',
+                          side_effect=lambda bill_no, cn, conn=None: support.sample_entry_df(cn)):
             df, _ = new_main.process_delivery_data('A/B/C', 2)
         self.assertEqual(len(df), 3)
 
@@ -44,11 +47,12 @@ class ProcessDeliveryDataTest(unittest.TestCase):
         """从文档粘贴的 “ JHS1 / JHS2 ” 要能正常查（历史上会因空格查不到）。"""
         calls = []
 
-        def fake_query(bill_no, code_name):
+        def fake_query(bill_no, code_name, conn=None):
             calls.append(bill_no)
             return support.sample_entry_df(code_name)
 
-        with patch.object(server_connect, 'query_SEord', side_effect=fake_query):
+        with support.patch_connection(), \
+             patch.object(server_connect, 'query_SEord', side_effect=fake_query):
             df, seout_id = new_main.process_delivery_data(' jhs1 / jhs2 / ', 1)
 
         self.assertEqual(calls, ['JHS1', 'JHS2'])
@@ -58,13 +62,17 @@ class ProcessDeliveryDataTest(unittest.TestCase):
     def test_only_separators_returns_none(self):
         self.assertEqual(new_main.process_delivery_data(' / / ', 1), (None, None))
 
-    def test_query_error_propagates_and_route_survives(self):
-        """数据层抛异常时，打印路由要兜底渲染错误提示而不是 500。"""
+    def test_query_error_propagates_and_route_returns_500(self):
+        """数据库故障不能被扮成“未查询到数据”：打印路由要回 500 并保留单号。"""
         client = support.make_client()
-        with patch.object(server_connect, 'query_SEord', side_effect=RuntimeError('db down')):
+        with support.patch_connection(), \
+             patch.object(server_connect, 'query_SEord',
+                          side_effect=server_connect.QueryError('db down')):
             resp = client.post('/yunHaiPrint', data={'inputEntry': 'JHS0001'})
-        self.assertEqual(resp.status_code, 200)
-        self.assertIn('操作出错'.encode('utf-8'), resp.data)
+        self.assertEqual(resp.status_code, 500)
+        body = resp.get_data(as_text=True)
+        self.assertIn('数据库连接失败', body)
+        self.assertIn('JHS0001', body)  # 输入回显，用户不用重敲
 
 
 class ParseSpecStringTest(unittest.TestCase):

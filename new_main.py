@@ -43,10 +43,14 @@ log_file = os.path.join(log_dir, 'app.log')
 handler = RotatingFileHandler(log_file, maxBytes=10485760, backupCount=5, encoding='utf-8')
 handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
 
-# 配置日志
+# 配置日志：挂在 root 上，server_connect 等模块的 logger 才会一起落盘
+# （以前只挂在 new_main 一个 logger 上，其它模块的 error 只进 stderr）
+root_logger = logging.getLogger()
+root_logger.setLevel(logging.INFO)
+if not any(getattr(h, 'baseFilename', None) == handler.baseFilename for h in root_logger.handlers):
+    root_logger.addHandler(handler)
+
 logger = logging.getLogger(__name__)
-logger.setLevel(logging.INFO)
-logger.addHandler(handler)
 
 # ===== 应用工厂 =====
 def create_app():
@@ -59,6 +63,9 @@ def create_app():
     Bootstrap4(app)
     os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 
+    # 启动自检：用了代码内默认口令就在 app.log 里告警（不强制、不阻断启动）
+    server_connect.warn_if_default_password()
+
     @app.errorhandler(404)
     def not_found(e):
         return render_template('error.html', error='页面未找到 (404)'), 404
@@ -66,7 +73,10 @@ def create_app():
     @app.errorhandler(413)
     def payload_too_large(e):
         logger.warning('上传内容超过大小限制')
-        return render_template('error.html', error='上传内容过大（单次总上限 100MB），请拆分成多个文件'), 413
+        return render_template(
+            'error.html',
+            error='文件过大：单文件上限 80MB，单次合计上限 100MB，请拆分或压缩后重试',
+        ), 413
 
     @app.errorhandler(500)
     def server_error(e):
@@ -85,12 +95,15 @@ def handle_errors(f):
             return f(*args, **kwargs)
         except HTTPException:
             # 413/404 等交给 Flask 的 errorhandler 处理（保留状态码与友好文案），
-            # 否则会被当成普通异常渲染成 200 的通用错误页
+            # 否则会被当成普通异常渲染成 500 的通用错误页
             raise
+        except server_connect.QueryError as e:
+            logger.error(f"数据库错误 in {f.__name__}: {e}", exc_info=True)
+            return render_template('error.html', error='数据库连接失败，请稍后重试'), 500
         except Exception as e:
             logger.error(f"Error in {f.__name__}: {str(e)}", exc_info=True)
             flash('操作出错，详情请查看服务日志', "error")
-            return render_template('error.html', error='操作出错，详情请查看服务日志')
+            return render_template('error.html', error='操作出错，详情请查看服务日志'), 500
     return decorated_function
 
 # 文件类型验证
@@ -111,8 +124,15 @@ def process_delivery_data(data: str, code_name: int) -> Tuple[Optional[pd.DataFr
     logger.info(f"格式化输入单号：{data_list}")
     
     try:
+        # 一个请求只建一条连接：多单号共用同一条，异常路径也保证关闭
+        conn = server_connect.get_connection()
+        try:
+            results = [server_connect.query_SEord(ds, code_name, conn=conn)
+                       for ds in data_list]
+        finally:
+            conn.close()
+
         # 过滤掉空的 DataFrame（全部未命中时避免 concat([]) 抛 ValueError）
-        results = [server_connect.query_SEord(ds, code_name) for ds in data_list]
         non_empty = [df for df in results if not df.empty]
         if not non_empty:
             return None, None
@@ -145,10 +165,14 @@ def handle_print_request(request, code_name: int, template_name: str):
             
         # 将 DataFrame 转换为字典列表
         return render_template(template_name, table=datas.to_dict(orient='records'), data=seout_id)
+    except server_connect.QueryError as e:
+        logger.error(f"数据库错误 in handle_print_request: {e}", exc_info=True)
+        flash('数据库连接失败，请稍后重试', "error")
+        return render_template(template_name, data=request.form.get('inputEntry', '')), 500
     except Exception as e:
         logger.error(f"Error in handle_print_request: {str(e)}", exc_info=True)
         flash('操作出错，详情请查看服务日志', "error")
-        return render_template(template_name)
+        return render_template(template_name, data=request.form.get('inputEntry', '')), 500
 
 # ===== 路由定义 =====
 @app.route('/')
@@ -263,10 +287,14 @@ def zhidongli():
                              tables=processed_data.to_dict(orient='records'),
                              data=seout_id,
                              names=processed_data.columns)
+    except server_connect.QueryError as e:
+        logger.error(f"数据库错误 in zhidongli route: {e}", exc_info=True)
+        flash('数据库连接失败，请稍后重试', "error")
+        return render_template('zhidongli.html', data=request.form.get('inputEntry', '')), 500
     except Exception as e:
         logger.error(f"Error in zhidongli route: {str(e)}", exc_info=True)
         flash('操作出错，详情请查看服务日志', "error")
-        return render_template('zhidongli.html')
+        return render_template('zhidongli.html', data=request.form.get('inputEntry', '')), 500
 
 # 物料查询处理函数
 def process_material_query(q_data: str, query_func) -> Tuple[Optional[pd.DataFrame], str]:
@@ -307,17 +335,29 @@ def queryMaterial():
             logger.warning(f"未查询到数据: {q_data}")
             # 提示显示在下方查询结果区域内（不再用顶部 flash）
             return render_template('queryMaterial.html',
-                                   message='未查询到数据，请检查输入')
+                                   message='未查询到数据，请检查输入', q=q_data)
             
         logger.info(f"{query_type}成功: {result.shape[0]} 条记录")
-        return render_template('queryMaterial.html', datas=result.iterrows())
+        truncated = bool(getattr(result, 'attrs', {}).get('truncated'))
+        if truncated:
+            logger.info(f"结果被截断到前 {server_connect.MATERIAL_LIMIT} 条: {q_data}")
+        return render_template('queryMaterial.html', datas=result.iterrows(), q=q_data,
+                               truncated=truncated)
     except ValueError as ve:
+        # 用户输入格式问题：不是服务端故障，保持 200
         logger.warning(f"查询格式错误: {str(ve)}")
-        return render_template('queryMaterial.html', message=str(ve))
+        return render_template('queryMaterial.html', message=str(ve),
+                               q=request.form.get('material', ''))
+    except server_connect.QueryError as e:
+        logger.error(f"数据库错误 in queryMaterial: {e}", exc_info=True)
+        return render_template('queryMaterial.html', message='数据库连接失败，请稍后重试',
+                               message_category='error',
+                               q=request.form.get('material', '')), 500
     except Exception as e:
         logger.error(f"Error in queryMaterial: {str(e)}", exc_info=True)
-        flash('查询出错，详情请查看服务日志', "error")
-        return render_template('queryMaterial.html')
+        return render_template('queryMaterial.html', message='查询出错，详情请查看服务日志',
+                               message_category='error',
+                               q=request.form.get('material', '')), 500
 
 @app.route('/LSMqueryMaterial', methods=['GET', 'POST'])
 @handle_errors
@@ -334,17 +374,29 @@ def LSMqueryMaterial():
             logger.warning(f"LSM未查询到数据: {q_data}")
             # 提示显示在下方查询结果区域内（不再用顶部 flash）
             return render_template('LSMqueryMaterial.html',
-                                   message='未查询到数据，请检查输入')
+                                   message='未查询到数据，请检查输入', q=q_data)
             
         logger.info(f"LSM{query_type}成功: {result.shape[0]} 条记录")
-        return render_template('LSMqueryMaterial.html', datas=result.iterrows())
+        truncated = bool(getattr(result, 'attrs', {}).get('truncated'))
+        if truncated:
+            logger.info(f"LSM 结果被截断到前 {server_connect.MATERIAL_LIMIT} 条: {q_data}")
+        return render_template('LSMqueryMaterial.html', datas=result.iterrows(), q=q_data,
+                               truncated=truncated)
     except ValueError as ve:
+        # 用户输入格式问题：不是服务端故障，保持 200
         logger.warning(f"LSM查询格式错误: {str(ve)}")
-        return render_template('LSMqueryMaterial.html', message=str(ve))
+        return render_template('LSMqueryMaterial.html', message=str(ve),
+                               q=request.form.get('material', ''))
+    except server_connect.QueryError as e:
+        logger.error(f"数据库错误 in LSMqueryMaterial: {e}", exc_info=True)
+        return render_template('LSMqueryMaterial.html', message='数据库连接失败，请稍后重试',
+                               message_category='error',
+                               q=request.form.get('material', '')), 500
     except Exception as e:
         logger.error(f"Error in LSMqueryMaterial: {str(e)}", exc_info=True)
-        flash('查询出错，详情请查看服务日志', "error")
-        return render_template('LSMqueryMaterial.html')
+        return render_template('LSMqueryMaterial.html', message='查询出错，详情请查看服务日志',
+                               message_category='error',
+                               q=request.form.get('material', '')), 500
 
 if __name__ == '__main__':
     app.run(debug=True, host='0.0.0.0')
@@ -357,11 +409,12 @@ if __name__ == '__main__':
 def pdf_translate():
     if request.method == 'POST':
         uploads = request.files.getlist('files')
-        files: List[Tuple[str, bytes]] = []
+        files: List[Tuple[str, Any]] = []
         for f in uploads:
             if not f or not f.filename:
                 continue
-            files.append((f.filename, f.read()))
+            # 传 FileStorage 本身：落盘时才分块读取，不再整包 f.read() 进内存
+            files.append((f.filename, f))
 
         model_id = request.form.get('model') or pdf_translate_jobs.default_model()
         pages = request.form.get('pages', '')
@@ -376,11 +429,15 @@ def pdf_translate():
             want_pdf = want_html = want_md = True
         mock = request.form.get('mock') == 'on'
 
-        job_id, err = pdf_translate_jobs.create_job(
-            files=files, model_id=model_id, pages=pages, dpi=dpi,
-            want_pdf=want_pdf, want_html=want_html, want_md=want_md,
-            text_layer=request.form.get('text_layer', 'auto'), mock=mock,
-        )
+        try:
+            job_id, err = pdf_translate_jobs.create_job(
+                files=files, model_id=model_id, pages=pages, dpi=dpi,
+                want_pdf=want_pdf, want_html=want_html, want_md=want_md,
+                text_layer=request.form.get('text_layer', 'auto'), mock=mock,
+            )
+        except pdf_translate_jobs.UploadTooLarge as e:
+            logger.warning(f'上传超限，已中止: {e}')
+            return render_template('error.html', error=str(e)), 413
         if err:
             flash(err, 'warning')
             return render_template('pdf_translate.html',

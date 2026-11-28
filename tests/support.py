@@ -107,3 +107,19 @@ def register_fake_job() -> str:
             'created_label': '', 'model': 'mock', 'mock': True,
         }
     return job_id
+
+
+def patch_connection(conn=None):
+    """B2：process_delivery_data 现在自己建连接，打桩它以免测试碰真库。
+
+    用法：with support.patch_connection(), patch.object(server_connect, 'query_SEord', ...):
+    """
+    from unittest.mock import MagicMock, patch
+
+    return patch.object(server_connect, 'get_connection', return_value=conn or MagicMock())
+
+
+def clear_jobs() -> None:
+    """清空内存任务表（测试用；不动磁盘目录）。"""
+    with pdf_translate_jobs._lock:
+        pdf_translate_jobs._jobs.clear()

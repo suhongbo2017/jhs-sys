@@ -11,12 +11,34 @@ from typing import Optional, Callable
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+
+class QueryError(RuntimeError):
+    """数据库访问失败（连接、执行或取数出错）。
+
+    与“查不到”严格区分：空结果是业务事实，返回空 DataFrame；
+    本异常表示服务端故障，调用方必须按 5xx 处理，不能渲染成“未查询到数据”。
+    """
+
+
 # ===== 数据库配置（内网使用，密码直接写在代码中）=====
 server = os.getenv('DB_SERVER', '192.168.0.234')
 database = os.getenv('DB_DATABASE', 'AIS20191210135722')
 username = os.getenv('DB_USERNAME', 'sa')
-# 内网环境：默认值仅为免配置兑底，可被 .env / 环境变量覆盖
-password = os.getenv('DB_PASSWORD', 'Jhs16888')
+# 内网环境：默认值仅为免配置兜底，可被 .env / 环境变量覆盖
+DEFAULT_PASSWORD = 'Jhs16888'
+password = os.getenv('DB_PASSWORD', DEFAULT_PASSWORD)
+
+# 连接/登录超时（秒）。以前不设，DB 不可达时 pyodbc 会干等 30s+。
+# 注：ODBC Driver 18 对同一主机做两次登录尝试，实际墙钟约为该值的 2 倍。
+DEFAULT_DB_TIMEOUT_S = 2
+
+
+def _db_timeout() -> int:
+    """当前生效的连接超时：环境变量 DB_TIMEOUT 优先，否则用默认值。"""
+    return int(os.getenv('DB_TIMEOUT', str(DEFAULT_DB_TIMEOUT_S)))
+
+
+DB_TIMEOUT_S = _db_timeout()
 
 DB_SCHEMA_2019 = f"{database}.dbo"
 DB_SCHEMA_2023 = os.getenv('DB_SCHEMA_2023', 'AIS20230525154804.dbo')
@@ -24,6 +46,18 @@ DB_SCHEMA_2023 = os.getenv('DB_SCHEMA_2023', 'AIS20230525154804.dbo')
 COLUMNS_SEOUTSTOCK = [
     'FInterID', 'FBillNo', 'FTranType', 'FSalType', 'FCustID'
 ]
+
+
+def warn_if_default_password() -> bool:
+    """启动自检：用了代码内默认口令就告警（老板口径：不强制、不删默认值）。
+
+    由 create_app() 在日志 handler 挂好之后调用，告警才会进 logs/app.log；
+    模块导入期调用会落到 stderr。
+    """
+    if os.getenv('DB_PASSWORD'):
+        return False
+    logger.warning('DB_PASSWORD 未设置，正在使用代码内默认口令，请在 .env 配置')
+    return True
 
 
 # ===== 数据库连接 =====
@@ -34,11 +68,19 @@ _ODBC_CANDIDATES = [
     'SQL Server',
 ]
 
+# 驱动名解析结果（进程内只算一次）
+_driver_name: Optional[str] = None
 
-def get_connection():
-    """获取数据库连接（连接不缓存，由 with 块管理生命周期）。
-    驱动自适应：按候选列表匹配本机已安装的 ODBC 驱动。
+
+def _resolve_driver() -> str:
+    """解析一次 ODBC 驱动名并缓存。
+
+    pyodbc.drivers() 会枚举注册表，以前每次 get_connection 都调一遍；
+    驱动不会在进程运行中变化，缓存即可（测试里把 _driver_name 置 None 可重算）。
     """
+    global _driver_name
+    if _driver_name:
+        return _driver_name
     available = pyodbc.drivers()
     driver = next((d for d in _ODBC_CANDIDATES if d in available), None)
     if driver is None:
@@ -46,6 +88,17 @@ def get_connection():
             f'未找到 SQL Server ODBC 驱动，本机已安装: {available or "无"}。'
             f'候选: {_ODBC_CANDIDATES}'
         )
+    _driver_name = driver
+    return driver
+
+
+def get_connection():
+    """获取数据库连接（连接不缓存，由调用方管理生命周期）。
+
+    驱动自适应（解析结果缓存在 _driver_name）；连接/登录超时由 DB_TIMEOUT_S 控制，
+    超时与连接失败都抛 QueryError。
+    """
+    driver = _resolve_driver()
 
     parts = [
         f'DRIVER={{{driver}}};',
@@ -55,7 +108,14 @@ def get_connection():
     if '18' in driver:
         # Driver 18 默认强制加密，自签名证书需跳过校验
         parts.append('TrustServerCertificate=yes;')
-    return pyodbc.connect(''.join(parts))
+    try:
+        return pyodbc.connect(''.join(parts), timeout=DB_TIMEOUT_S)
+    except pyodbc.Error as e:
+        msg = str(e)
+        lowered = msg.lower()
+        if 'hyt00' in lowered or 'timeout' in lowered or '超时' in msg:
+            raise QueryError(f'数据库连接超时（{DB_TIMEOUT_S}s）：{msg}') from e
+        raise QueryError(f'数据库连接失败：{msg}') from e
 
 
 # ===== 查询配置（数据驱动替代 6 个重复函数）=====
@@ -181,55 +241,94 @@ def _query_entry(cursor, finter_id: int, code_name: int) -> pd.DataFrame:
     return df
 
 
-def query_SEord(params: str, code_name: int) -> pd.DataFrame:
-    """查询送货单：先查表头获取 FInterID，再查明细"""
-    try:
-        with get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                f"SELECT {', '.join(COLUMNS_SEOUTSTOCK)} "
-                f"FROM {DB_SCHEMA_2019}.SEOutStock WHERE FBILLNO = ?",
-                params
-            )
-            rows = cursor.fetchall()
-            if not rows:
-                logger.warning(f"未找到送货单，单号: {params}")
-                return pd.DataFrame()
+def query_SEord(params: str, code_name: int, conn=None) -> pd.DataFrame:
+    """查询送货单：先查表头获取 FInterID，再查明细。
 
-            finter_id = rows[0][0]
-            return _query_entry(cursor, finter_id, code_name)
+    conn：可传入已建立的连接复用（批量单号时一个请求只连一次）；
+    不传则自建并在返回前关闭。连接/执行失败抛 QueryError。
+    """
+    own_conn = conn is None
+    if own_conn:
+        conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"SELECT {', '.join(COLUMNS_SEOUTSTOCK)} "
+            f"FROM {DB_SCHEMA_2019}.SEOutStock WHERE FBILLNO = ?",
+            params
+        )
+        rows = cursor.fetchall()
+        if not rows:
+            logger.warning(f"未找到送货单，单号: {params}")
+            return pd.DataFrame()
+
+        finter_id = rows[0][0]
+        return _query_entry(cursor, finter_id, code_name)
 
     except Exception as e:
-        logger.error(f'query_SEord 出错 (单号={params}, code={code_name}): {e}', exc_info=True)
-        return pd.DataFrame()
+        # 连接/执行/取数失败不等于“查不到”：上抛 QueryError，由路由按 5xx 处理
+        raise QueryError(f'query_SEord 失败 (单号={params}, code={code_name}): {e}') from e
+    finally:
+        if own_conn:
+            conn.close()
 
 
 # ===== 物料查询（通用函数替代两个重复函数）=====
+MATERIAL_LIMIT = 500  # 单次物料查询最多返回行数；超出时页面提示“仅显示前 500 条”
+
+
 def _query_material(params: str, schema: str) -> pd.DataFrame:
-    """通用物料查询，schema 参数区分不同数据库"""
+    """通用物料查询，schema 参数区分不同数据库。
+
+    最多返回 MATERIAL_LIMIT 行；若被截断，df.attrs['truncated'] = True 供页面提示。
+    判定只在“拿满 500 行”时补一次 COUNT，既不会把恰好 500 条误判成截断，
+    也不必每次查询都多跑一条聚合。
+    """
     like_param = f'%{params}%'
-    sql = f"""
-        SELECT t1.FName, t1.FModel, t1.FNumber, t1.FShortNumber, t1.FItemID, t3.FName AS FUnitName
+    base_sql = f"""
         FROM {schema}.t_ICItemCore t1
         JOIN {schema}.t_ICItemBase t2 ON t1.FItemID = t2.FItemID
         JOIN {schema}.t_MeasureUnit t3 ON t2.FUnitID = t3.FMeasureUnitID
         WHERE t1.FNAME LIKE ? OR t1.FModel LIKE ? OR t1.FNumber LIKE ?
     """
+    sql = ('SELECT TOP ' + str(MATERIAL_LIMIT) +
+           ' t1.FName, t1.FModel, t1.FNumber, t1.FShortNumber, t1.FItemID, '
+           't3.FName AS FUnitName' + base_sql)
+    count_sql = 'SELECT COUNT(*)' + base_sql
     try:
-        with get_connection() as conn:
+        conn = get_connection()
+        try:
             cursor = conn.cursor()
             cursor.execute(sql, like_param, like_param, like_param)
             rows = cursor.fetchall()
             if not rows:
                 logger.warning(f'物料查询结果为空: {params}')
-                return pd.DataFrame()
+                empty = pd.DataFrame()
+                empty.attrs['truncated'] = False
+                return empty
 
             columns = ['物料名称', '规格型号', '物料代码', '短代码', '内码', '单位']
             df = pd.DataFrame.from_records(rows, columns=columns)
+            truncated = False
+            if len(rows) >= MATERIAL_LIMIT:
+                cursor.execute(count_sql, like_param, like_param, like_param)
+                hit = cursor.fetchone()
+                total = int(hit[0] or 0) if hit else 0
+                truncated = total > len(rows)
+                if truncated:
+                    logger.warning(
+                        f'物料查询命中 {total} 条，仅返回前 {MATERIAL_LIMIT} 条: {params}'
+                    )
+            df.attrs['truncated'] = truncated
+            df.attrs['limit'] = MATERIAL_LIMIT
             return df
+        finally:
+            conn.close()
+    except QueryError:
+        raise
     except Exception as e:
-        logger.error(f'_query_material 出错: {e}', exc_info=True)
-        return pd.DataFrame()
+        # 同 query_SEord：故障上抛，空结果仍返回空 DataFrame
+        raise QueryError(f'物料查询失败 (schema={schema}, 关键词={params}): {e}') from e
 
 
 def queryMaterial(params: str) -> pd.DataFrame:

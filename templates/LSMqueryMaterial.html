@@ -25,7 +25,7 @@
   <form action="/LSMqueryMaterial" method="post">
     <div class="search-pill">
       <i class="bi bi-search"></i>
-      <input type="text" placeholder="输入要查询的物料名称 / 规格 / 代码" id="material" name="material" required autocomplete="off">
+      <input type="text" placeholder="输入要查询的物料名称 / 规格 / 代码" id="material" name="material" value="{{ q or '' }}" required autocomplete="off">
       <button type="submit" class="btn-pill btn-pill-primary"><i class="bi bi-funnel"></i> 查询</button>
     </div>
   </form>
@@ -33,7 +33,10 @@
 
 <div class="table-card">
   {% if message %}
-  <div class="alert alert-warning text-center mb-0" role="alert">{{ message }}</div>
+  <div class="alert alert-{{ 'danger' if message_category == 'error' else 'warning' }} text-center mb-0" role="alert">{{ message }}</div>
+  {% endif %}
+  {% if truncated %}
+  <div class="alert alert-warning text-center mb-0" role="alert">结果超过 500 条，仅显示前 500 条，请收窄条件</div>
   {% endif %}
   <table id="myTable" class="display">
     <thead>

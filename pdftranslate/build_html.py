@@ -7,6 +7,7 @@ import html
 import io
 import json
 from pathlib import Path
+from typing import Iterable
 
 from PIL import Image
 
@@ -244,7 +245,7 @@ def _block_html(block: Block, base_px: float) -> str:
 
 
 def build_html(
-    page_images: list[tuple[int, bytes]],
+    page_images: Iterable[tuple[int, bytes]],
     results: list[PageResult],
     source: str,
     out_dir: Path,
