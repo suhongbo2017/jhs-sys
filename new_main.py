@@ -73,7 +73,10 @@ def create_app():
     @app.errorhandler(413)
     def payload_too_large(e):
         logger.warning('上传内容超过大小限制')
-        return render_template('error.html', error='上传内容过大（单次总上限 100MB），请拆分成多个文件'), 413
+        return render_template(
+            'error.html',
+            error='文件过大：单文件上限 80MB，单次合计上限 100MB，请拆分或压缩后重试',
+        ), 413
 
     @app.errorhandler(500)
     def server_error(e):
