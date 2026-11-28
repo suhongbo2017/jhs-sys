@@ -11,6 +11,15 @@ from typing import Optional, Callable
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+
+class QueryError(RuntimeError):
+    """数据库访问失败（连接、执行或取数出错）。
+
+    与“查不到”严格区分：空结果是业务事实，返回空 DataFrame；
+    本异常表示服务端故障，调用方必须按 5xx 处理，不能渲染成“未查询到数据”。
+    """
+
+
 # ===== 数据库配置（内网使用，密码直接写在代码中）=====
 server = os.getenv('DB_SERVER', '192.168.0.234')
 database = os.getenv('DB_DATABASE', 'AIS20191210135722')
@@ -200,8 +209,8 @@ def query_SEord(params: str, code_name: int) -> pd.DataFrame:
             return _query_entry(cursor, finter_id, code_name)
 
     except Exception as e:
-        logger.error(f'query_SEord 出错 (单号={params}, code={code_name}): {e}', exc_info=True)
-        return pd.DataFrame()
+        # 连接/执行/取数失败不等于“查不到”：上抛 QueryError，由路由按 5xx 处理
+        raise QueryError(f'query_SEord 失败 (单号={params}, code={code_name}): {e}') from e
 
 
 # ===== 物料查询（通用函数替代两个重复函数）=====
@@ -228,8 +237,8 @@ def _query_material(params: str, schema: str) -> pd.DataFrame:
             df = pd.DataFrame.from_records(rows, columns=columns)
             return df
     except Exception as e:
-        logger.error(f'_query_material 出错: {e}', exc_info=True)
-        return pd.DataFrame()
+        # 同 query_SEord：故障上抛，空结果仍返回空 DataFrame
+        raise QueryError(f'物料查询失败 (schema={schema}, 关键词={params}): {e}') from e
 
 
 def queryMaterial(params: str) -> pd.DataFrame:
