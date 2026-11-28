@@ -406,11 +406,12 @@ if __name__ == '__main__':
 def pdf_translate():
     if request.method == 'POST':
         uploads = request.files.getlist('files')
-        files: List[Tuple[str, bytes]] = []
+        files: List[Tuple[str, Any]] = []
         for f in uploads:
             if not f or not f.filename:
                 continue
-            files.append((f.filename, f.read()))
+            # 传 FileStorage 本身：落盘时才分块读取，不再整包 f.read() 进内存
+            files.append((f.filename, f))
 
         model_id = request.form.get('model') or pdf_translate_jobs.default_model()
         pages = request.form.get('pages', '')
@@ -425,11 +426,15 @@ def pdf_translate():
             want_pdf = want_html = want_md = True
         mock = request.form.get('mock') == 'on'
 
-        job_id, err = pdf_translate_jobs.create_job(
-            files=files, model_id=model_id, pages=pages, dpi=dpi,
-            want_pdf=want_pdf, want_html=want_html, want_md=want_md,
-            text_layer=request.form.get('text_layer', 'auto'), mock=mock,
-        )
+        try:
+            job_id, err = pdf_translate_jobs.create_job(
+                files=files, model_id=model_id, pages=pages, dpi=dpi,
+                want_pdf=want_pdf, want_html=want_html, want_md=want_md,
+                text_layer=request.form.get('text_layer', 'auto'), mock=mock,
+            )
+        except pdf_translate_jobs.UploadTooLarge as e:
+            logger.warning(f'上传超限，已中止: {e}')
+            return render_template('error.html', error=str(e)), 413
         if err:
             flash(err, 'warning')
             return render_template('pdf_translate.html',

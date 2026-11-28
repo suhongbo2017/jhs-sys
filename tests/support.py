@@ -117,3 +117,9 @@ def patch_connection(conn=None):
     from unittest.mock import MagicMock, patch
 
     return patch.object(server_connect, 'get_connection', return_value=conn or MagicMock())
+
+
+def clear_jobs() -> None:
+    """清空内存任务表（测试用；不动磁盘目录）。"""
+    with pdf_translate_jobs._lock:
+        pdf_translate_jobs._jobs.clear()
