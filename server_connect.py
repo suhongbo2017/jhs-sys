@@ -29,7 +29,16 @@ DEFAULT_PASSWORD = 'Jhs16888'
 password = os.getenv('DB_PASSWORD', DEFAULT_PASSWORD)
 
 # 连接/登录超时（秒）。以前不设，DB 不可达时 pyodbc 会干等 30s+。
-DB_TIMEOUT_S = int(os.getenv('DB_TIMEOUT', '5'))
+# 注：ODBC Driver 18 对同一主机做两次登录尝试，实际墙钟约为该值的 2 倍。
+DEFAULT_DB_TIMEOUT_S = 2
+
+
+def _db_timeout() -> int:
+    """当前生效的连接超时：环境变量 DB_TIMEOUT 优先，否则用默认值。"""
+    return int(os.getenv('DB_TIMEOUT', str(DEFAULT_DB_TIMEOUT_S)))
+
+
+DB_TIMEOUT_S = _db_timeout()
 
 DB_SCHEMA_2019 = f"{database}.dbo"
 DB_SCHEMA_2023 = os.getenv('DB_SCHEMA_2023', 'AIS20230525154804.dbo')

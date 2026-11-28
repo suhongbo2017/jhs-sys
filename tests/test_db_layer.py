@@ -38,7 +38,6 @@ class GetConnectionTest(unittest.TestCase):
         dsn = connect.call_args[0][0]
         self.assertIn(f'DRIVER={{{DRIVER}}}', dsn)
         self.assertEqual(connect.call_args[1].get('timeout'), server_connect.DB_TIMEOUT_S)
-        self.assertEqual(server_connect.DB_TIMEOUT_S, 5)
 
     def test_timeout_raises_query_error(self):
         with patch.object(server_connect.pyodbc, 'drivers', return_value=[DRIVER]), \
@@ -62,6 +61,18 @@ class GetConnectionTest(unittest.TestCase):
             # 仍然能连（老板口径：不强制、不删默认值）
             self.assertIs(server_connect.get_connection(), conn)
         self.assertIn('DB_PASSWORD', logs.output[0])
+
+
+class TimeoutDefaultTest(unittest.TestCase):
+    def test_default_is_two_seconds(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('DB_TIMEOUT', None)
+            self.assertEqual(server_connect.DEFAULT_DB_TIMEOUT_S, 2)
+            self.assertEqual(server_connect._db_timeout(), 2)
+
+    def test_env_overrides_default(self):
+        with patch.dict(os.environ, {'DB_TIMEOUT': '7'}):
+            self.assertEqual(server_connect._db_timeout(), 7)
 
 
 def _entry_rows():

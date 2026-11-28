@@ -80,6 +80,10 @@ gunicorn -c gunicorn.conf.py wsgi:application
 ```
 Gunicorn 将在 `0.0.0.0:8080` 启动服务。
 
+**单 worker + 线程，不要加 workers。** PDF 翻译任务的进度/产物存在进程内存里，多 worker 会让任务建在一个进程、轮询与下载落到另一个进程，表现为「任务不存在」。`gunicorn.conf.py` 已固定 `workers=1`、`worker_class="gthread"`、`threads=8`、`timeout=600`（视觉模型单页最慢 300s）。
+
+**数据库超时**：`DB_TIMEOUT`（秒，默认 2）控制连接/登录超时，超时抛 `QueryError` 并返回 500。ODBC Driver 18 对同一主机做两次登录尝试，所以实际墙钟约为该值的 2 倍（默认 ≈4s）。
+
 ### 桌面客户端模式 (Desktop Client)
 如果您希望像普通的 Windows 软件一样以窗口形式运行该程序，请使用桌面启动器：
 ```bash
