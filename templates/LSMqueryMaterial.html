@@ -35,6 +35,9 @@
   {% if message %}
   <div class="alert alert-{{ 'danger' if message_category == 'error' else 'warning' }} text-center mb-0" role="alert">{{ message }}</div>
   {% endif %}
+  {% if truncated %}
+  <div class="alert alert-warning text-center mb-0" role="alert">结果超过 500 条，仅显示前 500 条，请收窄条件</div>
+  {% endif %}
   <table id="myTable" class="display">
     <thead>
       <tr>

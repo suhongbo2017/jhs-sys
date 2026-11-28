@@ -63,6 +63,9 @@ def create_app():
     Bootstrap4(app)
     os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 
+    # 启动自检：用了代码内默认口令就在 app.log 里告警（不强制、不阻断启动）
+    server_connect.warn_if_default_password()
+
     @app.errorhandler(404)
     def not_found(e):
         return render_template('error.html', error='页面未找到 (404)'), 404
@@ -118,8 +121,15 @@ def process_delivery_data(data: str, code_name: int) -> Tuple[Optional[pd.DataFr
     logger.info(f"格式化输入单号：{data_list}")
     
     try:
+        # 一个请求只建一条连接：多单号共用同一条，异常路径也保证关闭
+        conn = server_connect.get_connection()
+        try:
+            results = [server_connect.query_SEord(ds, code_name, conn=conn)
+                       for ds in data_list]
+        finally:
+            conn.close()
+
         # 过滤掉空的 DataFrame（全部未命中时避免 concat([]) 抛 ValueError）
-        results = [server_connect.query_SEord(ds, code_name) for ds in data_list]
         non_empty = [df for df in results if not df.empty]
         if not non_empty:
             return None, None
@@ -325,7 +335,11 @@ def queryMaterial():
                                    message='未查询到数据，请检查输入', q=q_data)
             
         logger.info(f"{query_type}成功: {result.shape[0]} 条记录")
-        return render_template('queryMaterial.html', datas=result.iterrows(), q=q_data)
+        truncated = bool(getattr(result, 'attrs', {}).get('truncated'))
+        if truncated:
+            logger.info(f"结果被截断到前 {server_connect.MATERIAL_LIMIT} 条: {q_data}")
+        return render_template('queryMaterial.html', datas=result.iterrows(), q=q_data,
+                               truncated=truncated)
     except ValueError as ve:
         # 用户输入格式问题：不是服务端故障，保持 200
         logger.warning(f"查询格式错误: {str(ve)}")
@@ -360,7 +374,11 @@ def LSMqueryMaterial():
                                    message='未查询到数据，请检查输入', q=q_data)
             
         logger.info(f"LSM{query_type}成功: {result.shape[0]} 条记录")
-        return render_template('LSMqueryMaterial.html', datas=result.iterrows(), q=q_data)
+        truncated = bool(getattr(result, 'attrs', {}).get('truncated'))
+        if truncated:
+            logger.info(f"LSM 结果被截断到前 {server_connect.MATERIAL_LIMIT} 条: {q_data}")
+        return render_template('LSMqueryMaterial.html', datas=result.iterrows(), q=q_data,
+                               truncated=truncated)
     except ValueError as ve:
         # 用户输入格式问题：不是服务端故障，保持 200
         logger.warning(f"LSM查询格式错误: {str(ve)}")
