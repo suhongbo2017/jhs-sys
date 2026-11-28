@@ -52,8 +52,29 @@ def _shrink(png: bytes, max_side: int) -> tuple[bytes, int, int]:
     return buf.getvalue(), img.width, img.height
 
 
-def load_page(path: Path, index: int, dpi: int = 250, max_side: int = 2200) -> Page:
-    """渲染单页。index 从 1 开始。"""
+def _render_pdf_page(doc, path: Path, index: int, dpi: int, max_side: int) -> Page:
+    if not 1 <= index <= doc.page_count:
+        raise IndexError(f'{path.name} 只有 {doc.page_count} 页，请求第 {index} 页')
+    page = doc[index - 1]
+    pix = page.get_pixmap(dpi=dpi)
+    png, w, h = _shrink(pix.tobytes('png'), max_side)
+    return Page(
+        index=index,
+        png=png,
+        width=w,
+        height=h,
+        page_width_pt=page.rect.width,
+        page_height_pt=page.rect.height,
+    )
+
+
+def load_page(path: Path, index: int, dpi: int = 250, max_side: int = 2200,
+              doc=None) -> Page:
+    """渲染单页。index 从 1 开始。
+
+    doc：可传入已打开的 PyMuPDF 文档复用（逐页渲染时避免每页重新解析文件）；
+    不传则自己开、自己关。
+    """
     if is_image(path):
         if index != 1:
             raise IndexError(f'图片只有 1 页：{path.name}')
@@ -63,20 +84,10 @@ def load_page(path: Path, index: int, dpi: int = 250, max_side: int = 2200) -> P
         png, w, h = _shrink(buf.getvalue(), max_side)
         return Page(index=1, png=png, width=w, height=h)
 
-    with pymupdf.open(path) as doc:
-        if not 1 <= index <= doc.page_count:
-            raise IndexError(f'{path.name} 只有 {doc.page_count} 页，请求第 {index} 页')
-        page = doc[index - 1]
-        pix = page.get_pixmap(dpi=dpi)
-        png, w, h = _shrink(pix.tobytes('png'), max_side)
-        return Page(
-            index=index,
-            png=png,
-            width=w,
-            height=h,
-            page_width_pt=page.rect.width,
-            page_height_pt=page.rect.height,
-        )
+    if doc is not None:
+        return _render_pdf_page(doc, path, index, dpi, max_side)
+    with pymupdf.open(path) as own:
+        return _render_pdf_page(own, path, index, dpi, max_side)
 
 
 def load_pages(path: Path, dpi: int = 250, max_side: int = 2200, indices: set[int] | None = None) -> list[Page]:
