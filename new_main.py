@@ -43,10 +43,14 @@ log_file = os.path.join(log_dir, 'app.log')
 handler = RotatingFileHandler(log_file, maxBytes=10485760, backupCount=5, encoding='utf-8')
 handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
 
-# 配置日志
+# 配置日志：挂在 root 上，server_connect 等模块的 logger 才会一起落盘
+# （以前只挂在 new_main 一个 logger 上，其它模块的 error 只进 stderr）
+root_logger = logging.getLogger()
+root_logger.setLevel(logging.INFO)
+if not any(getattr(h, 'baseFilename', None) == handler.baseFilename for h in root_logger.handlers):
+    root_logger.addHandler(handler)
+
 logger = logging.getLogger(__name__)
-logger.setLevel(logging.INFO)
-logger.addHandler(handler)
 
 # ===== 应用工厂 =====
 def create_app():
@@ -85,12 +89,15 @@ def handle_errors(f):
             return f(*args, **kwargs)
         except HTTPException:
             # 413/404 等交给 Flask 的 errorhandler 处理（保留状态码与友好文案），
-            # 否则会被当成普通异常渲染成 200 的通用错误页
+            # 否则会被当成普通异常渲染成 500 的通用错误页
             raise
+        except server_connect.QueryError as e:
+            logger.error(f"数据库错误 in {f.__name__}: {e}", exc_info=True)
+            return render_template('error.html', error='数据库连接失败，请稍后重试'), 500
         except Exception as e:
             logger.error(f"Error in {f.__name__}: {str(e)}", exc_info=True)
             flash('操作出错，详情请查看服务日志', "error")
-            return render_template('error.html', error='操作出错，详情请查看服务日志')
+            return render_template('error.html', error='操作出错，详情请查看服务日志'), 500
     return decorated_function
 
 # 文件类型验证
@@ -145,10 +152,14 @@ def handle_print_request(request, code_name: int, template_name: str):
             
         # 将 DataFrame 转换为字典列表
         return render_template(template_name, table=datas.to_dict(orient='records'), data=seout_id)
+    except server_connect.QueryError as e:
+        logger.error(f"数据库错误 in handle_print_request: {e}", exc_info=True)
+        flash('数据库连接失败，请稍后重试', "error")
+        return render_template(template_name, data=request.form.get('inputEntry', '')), 500
     except Exception as e:
         logger.error(f"Error in handle_print_request: {str(e)}", exc_info=True)
         flash('操作出错，详情请查看服务日志', "error")
-        return render_template(template_name)
+        return render_template(template_name, data=request.form.get('inputEntry', '')), 500
 
 # ===== 路由定义 =====
 @app.route('/')
@@ -263,10 +274,14 @@ def zhidongli():
                              tables=processed_data.to_dict(orient='records'),
                              data=seout_id,
                              names=processed_data.columns)
+    except server_connect.QueryError as e:
+        logger.error(f"数据库错误 in zhidongli route: {e}", exc_info=True)
+        flash('数据库连接失败，请稍后重试', "error")
+        return render_template('zhidongli.html', data=request.form.get('inputEntry', '')), 500
     except Exception as e:
         logger.error(f"Error in zhidongli route: {str(e)}", exc_info=True)
         flash('操作出错，详情请查看服务日志', "error")
-        return render_template('zhidongli.html')
+        return render_template('zhidongli.html', data=request.form.get('inputEntry', '')), 500
 
 # 物料查询处理函数
 def process_material_query(q_data: str, query_func) -> Tuple[Optional[pd.DataFrame], str]:
@@ -307,17 +322,25 @@ def queryMaterial():
             logger.warning(f"未查询到数据: {q_data}")
             # 提示显示在下方查询结果区域内（不再用顶部 flash）
             return render_template('queryMaterial.html',
-                                   message='未查询到数据，请检查输入')
+                                   message='未查询到数据，请检查输入', q=q_data)
             
         logger.info(f"{query_type}成功: {result.shape[0]} 条记录")
-        return render_template('queryMaterial.html', datas=result.iterrows())
+        return render_template('queryMaterial.html', datas=result.iterrows(), q=q_data)
     except ValueError as ve:
+        # 用户输入格式问题：不是服务端故障，保持 200
         logger.warning(f"查询格式错误: {str(ve)}")
-        return render_template('queryMaterial.html', message=str(ve))
+        return render_template('queryMaterial.html', message=str(ve),
+                               q=request.form.get('material', ''))
+    except server_connect.QueryError as e:
+        logger.error(f"数据库错误 in queryMaterial: {e}", exc_info=True)
+        return render_template('queryMaterial.html', message='数据库连接失败，请稍后重试',
+                               message_category='error',
+                               q=request.form.get('material', '')), 500
     except Exception as e:
         logger.error(f"Error in queryMaterial: {str(e)}", exc_info=True)
-        flash('查询出错，详情请查看服务日志', "error")
-        return render_template('queryMaterial.html')
+        return render_template('queryMaterial.html', message='查询出错，详情请查看服务日志',
+                               message_category='error',
+                               q=request.form.get('material', '')), 500
 
 @app.route('/LSMqueryMaterial', methods=['GET', 'POST'])
 @handle_errors
@@ -334,17 +357,25 @@ def LSMqueryMaterial():
             logger.warning(f"LSM未查询到数据: {q_data}")
             # 提示显示在下方查询结果区域内（不再用顶部 flash）
             return render_template('LSMqueryMaterial.html',
-                                   message='未查询到数据，请检查输入')
+                                   message='未查询到数据，请检查输入', q=q_data)
             
         logger.info(f"LSM{query_type}成功: {result.shape[0]} 条记录")
-        return render_template('LSMqueryMaterial.html', datas=result.iterrows())
+        return render_template('LSMqueryMaterial.html', datas=result.iterrows(), q=q_data)
     except ValueError as ve:
+        # 用户输入格式问题：不是服务端故障，保持 200
         logger.warning(f"LSM查询格式错误: {str(ve)}")
-        return render_template('LSMqueryMaterial.html', message=str(ve))
+        return render_template('LSMqueryMaterial.html', message=str(ve),
+                               q=request.form.get('material', ''))
+    except server_connect.QueryError as e:
+        logger.error(f"数据库错误 in LSMqueryMaterial: {e}", exc_info=True)
+        return render_template('LSMqueryMaterial.html', message='数据库连接失败，请稍后重试',
+                               message_category='error',
+                               q=request.form.get('material', '')), 500
     except Exception as e:
         logger.error(f"Error in LSMqueryMaterial: {str(e)}", exc_info=True)
-        flash('查询出错，详情请查看服务日志', "error")
-        return render_template('LSMqueryMaterial.html')
+        return render_template('LSMqueryMaterial.html', message='查询出错，详情请查看服务日志',
+                               message_category='error',
+                               q=request.form.get('material', '')), 500
 
 if __name__ == '__main__':
     app.run(debug=True, host='0.0.0.0')

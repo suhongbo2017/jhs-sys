@@ -58,13 +58,16 @@ class ProcessDeliveryDataTest(unittest.TestCase):
     def test_only_separators_returns_none(self):
         self.assertEqual(new_main.process_delivery_data(' / / ', 1), (None, None))
 
-    def test_query_error_propagates_and_route_survives(self):
-        """数据层抛异常时，打印路由要兜底渲染错误提示而不是 500。"""
+    def test_query_error_propagates_and_route_returns_500(self):
+        """数据库故障不能被扮成“未查询到数据”：打印路由要回 500 并保留单号。"""
         client = support.make_client()
-        with patch.object(server_connect, 'query_SEord', side_effect=RuntimeError('db down')):
+        with patch.object(server_connect, 'query_SEord',
+                          side_effect=server_connect.QueryError('db down')):
             resp = client.post('/yunHaiPrint', data={'inputEntry': 'JHS0001'})
-        self.assertEqual(resp.status_code, 200)
-        self.assertIn('操作出错'.encode('utf-8'), resp.data)
+        self.assertEqual(resp.status_code, 500)
+        body = resp.get_data(as_text=True)
+        self.assertIn('数据库连接失败', body)
+        self.assertIn('JHS0001', body)  # 输入回显，用户不用重敲
 
 
 class ParseSpecStringTest(unittest.TestCase):

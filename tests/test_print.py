@@ -107,13 +107,16 @@ class MaterialQueryRouteTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertIn('未查询到数据', resp.get_data(as_text=True))
 
-    def test_db_error_does_not_leak_details(self):
-        """异常对外只给通用文案，不得泄露异常内容（AGENTS §9-6）。"""
+    def test_db_error_returns_500_and_does_not_leak_details(self):
+        """数据库故障回 500；对外只给通用文案，不得泄露异常内容（AGENTS §9-6）。"""
         with patch.object(server_connect, 'queryMaterial',
-                          side_effect=RuntimeError('secret-password-in-dsn')):
+                          side_effect=server_connect.QueryError('secret-password-in-dsn')):
             resp = self.client.post('/queryMaterial', data={'material': 'PET'})
-        self.assertEqual(resp.status_code, 200)
-        self.assertNotIn('secret-password-in-dsn', resp.get_data(as_text=True))
+        self.assertEqual(resp.status_code, 500)
+        body = resp.get_data(as_text=True)
+        self.assertNotIn('secret-password-in-dsn', body)
+        self.assertIn('数据库连接失败', body)
+        self.assertIn('PET', body)  # 输入回显
 
 
 class TemplateFieldContractTest(unittest.TestCase):
