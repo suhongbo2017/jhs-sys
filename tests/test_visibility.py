@@ -22,7 +22,8 @@ class DbFailureVisibilityTest(unittest.TestCase):
         cls.client = support.make_client()
 
     def test_print_route_500_and_no_leak(self):
-        with patch.object(server_connect, 'query_SEord',
+        with support.patch_connection(), \
+             patch.object(server_connect, 'query_SEord',
                           side_effect=server_connect.QueryError('secret-dsn JHS0001234')):
             resp = self.client.post('/yunHaiPrint', data={'inputEntry': 'JHS0001234'})
         self.assertEqual(resp.status_code, 500)
@@ -46,7 +47,8 @@ class DbFailureVisibilityTest(unittest.TestCase):
         log_path = os.path.join(support.ROOT, 'logs', 'app.log')
         logging.disable(logging.NOTSET)  # support.py 默认静音，这里要真的落盘
         try:
-            with patch.object(server_connect, 'query_SEord',
+            with support.patch_connection(), \
+                 patch.object(server_connect, 'query_SEord',
                               side_effect=server_connect.QueryError('JHS9876543 库不可达')):
                 self.client.post('/yunHaiPrint', data={'inputEntry': 'JHS9876543'})
         finally:
