@@ -200,7 +200,7 @@ def _save_upload(src: Any, dest: Path) -> int:
                 chunk = data[start:start + UPLOAD_CHUNK]
                 written += len(chunk)
                 if written > MAX_FILE_BYTES:
-                    raise UploadTooLarge(f'文件过大：{dest.name}（上限 80MB）')
+                    raise UploadTooLarge(f'文件过大：{dest.name}（单文件上限 80MB，单次合计上限 100MB）')
                 out.write(chunk)
             return written
 
@@ -211,7 +211,7 @@ def _save_upload(src: Any, dest: Path) -> int:
                 break
             written += len(chunk)
             if written > MAX_FILE_BYTES:
-                raise UploadTooLarge(f'文件过大：{dest.name}（上限 80MB）')
+                raise UploadTooLarge(f'文件过大：{dest.name}（单文件上限 80MB，单次合计上限 100MB）')
             out.write(chunk)
     return written
 

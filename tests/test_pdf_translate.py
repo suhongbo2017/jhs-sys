@@ -41,7 +41,10 @@ class PdfUploadValidationTest(unittest.TestCase):
         finally:
             support.app.config['MAX_CONTENT_LENGTH'] = original
         self.assertEqual(resp.status_code, 413)
-        self.assertIn('上传内容过大'.encode('utf-8'), resp.data)
+        body = resp.data.decode('utf-8')
+        self.assertIn('文件过大', body)
+        self.assertIn('80MB', body)     # 单文件上限
+        self.assertIn('100MB', body)    # 单次合计上限
 
 
 class PdfJobAccessTest(unittest.TestCase):
