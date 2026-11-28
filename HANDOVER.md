@@ -12,6 +12,8 @@
 
 - **技术栈**：Python 3.11 + Flask 2.3 + pandas + pyodbc（SQL Server）+ Bootstrap-Flask 2.2；Windows 生产用 Waitress，Linux/Docker 用 Gunicorn
 - **部署形态**：① 服务器上 `wsgi.py`（Waitress，端口 8080）+ PM2 守护（`manage.bat`）；② Docker（`Dockerfile` + `docker-compose.yml`）；③ 桌面客户端 `gui_launcher.py`（pywebview 窗口，开发用）
+- **Gunicorn 必须是单 worker**：PDF 任务状态在进程内存（`pdf_translate_jobs._jobs`），`workers > 1` 会让任务与轮询落到不同进程、进度和产物直接丢；`gunicorn.conf.py` 固定 `workers=1`、`gthread`、`threads=8`、`timeout=600`
+- **数据库超时**：`DB_TIMEOUT`（秒，默认 2，代码常量 `DEFAULT_DB_TIMEOUT_S`）；ODBC Driver 18 双次登录尝试，墙钟≈2×（默认约 4s），超时抛 `QueryError` → 500
 - **数据库**：
   - 金蝶 2019 账套：SQL Server `192.168.0.234`，库 `AIS20191210135722`（schema 常量 `DB_SCHEMA_2019`）
   - 金蝶 2023 账套：同服务器，`AIS20230525154804`（仅 LSM 物料查询用）
@@ -133,6 +135,8 @@ print({p: c.get(p).status_code for p in routes})
 | 项 | 值 |
 |---|---|
 | 生产端口 | 8080（wsgi.py / gunicorn），开发 5000 |
+| Gunicorn | 必须单 worker：`workers=1` + `gthread` + `threads=8` + `timeout=600`（PDF 任务状态在进程内） |
+| DB 超时 | `DB_TIMEOUT` 默认 2s（墙钟≈4s），超时 → `QueryError` → 500 |
 | SQL Server | 192.168.0.234，账套 2019 主用、2023 仅 LSM |
 | MySQL | 192.168.0.118 / material_table（未启用） |
 | Python venv | `.venv`（uv 管理，`uv sync` 安装） |

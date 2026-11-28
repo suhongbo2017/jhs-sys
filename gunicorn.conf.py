@@ -1,17 +1,17 @@
-import multiprocessing
-import os # 导入 os 模块
+import os  # 导入 os 模块
 
 # 绑定的IP和端口
 bind = "0.0.0.0:8080"
 
-# 工作进程数
-# 建议根据应用程序的性质（CPU密集型 vs. I/O密集型）、服务器的CPU核心数和可用内存进行性能测试以优化此值。
-workers = multiprocessing.cpu_count() * 2 + 1
+# 工作进程数：必须是 1。
+# PDF 翻译任务的状态存在进程内存里（pdf_translate_jobs._jobs），
+# 多 worker 时任务建在 A 进程、轮询/下载落到 B 进程，进度与产物就会丢（404）。
+# 并发靠 gthread 线程，不靠多进程。
+workers = 1
 
-# 工作模式
-# 对于I/O密集型或需要更高并发的应用程序，可以考虑使用异步工作模式，例如 "gevent" 或 "eventlet"。
-# 这需要安装相应的库（例如 pip install gevent）。
-worker_class = "sync"
+# 工作模式：gthread（线程并发），单进程内 8 个线程
+worker_class = "gthread"
+threads = 8
 
 # 最大客户端并发数量
 worker_connections = 1000
@@ -19,9 +19,8 @@ worker_connections = 1000
 # 进程名称
 proc_name = "gunicorn_jhs_system"
 
-# 超时时间
-# 根据应用程序的实际需求调整此值。对于长时间运行的任务，可以考虑使用异步任务队列来处理。
-timeout = 30
+# 超时时间：视觉模型单页最慢 300s，30s 会把正在跑的任务 worker 杀掉
+timeout = 600
 
 # 访问日志文件 (使用绝对路径)
 log_dir = os.path.join(os.path.dirname(__file__), 'logs')
