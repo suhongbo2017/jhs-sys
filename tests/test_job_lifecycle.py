@@ -4,6 +4,7 @@
 """
 
 import io
+import shutil
 import time
 import unittest
 import uuid
@@ -60,6 +61,26 @@ class CreateJobValidationTest(unittest.TestCase):
         finally:
             jobs.MAX_FILE_BYTES = old
         self.assertEqual(_job_dirs(), before, '超限中止后不应留下 job 目录')
+
+    def test_reserved_and_long_names_are_sanitized(self):
+        self.assertEqual(jobs._safe_filename('CON.pdf'), '_CON.pdf')
+        self.assertEqual(jobs._safe_filename('nul'), '_nul')
+        self.assertEqual(jobs._safe_filename('../../evil.pdf'), 'evil.pdf')
+        self.assertEqual(jobs._safe_filename('C:\\Windows\\evil.pdf'), 'evil.pdf')
+        safe = jobs._safe_filename('a' * 300 + '.pdf')
+        self.assertLessEqual(len(safe), jobs.MAX_FILENAME_CHARS)
+        self.assertTrue(safe.endswith('.pdf'))
+
+    def test_save_oserror_returns_error_and_cleans_dir(self):
+        """磁盘满/权限不足不能留半成品目录，也不能 500（S-3）。"""
+        from unittest.mock import patch
+        before = _job_dirs()
+        with patch.object(jobs, '_save_upload', side_effect=OSError('disk full')):
+            job_id, err = jobs.create_job(files=[('a.pdf', b'%PDF-1.4')],
+                                          model_id='qwen', mock=True)
+        self.assertIsNone(job_id)
+        self.assertIn('文件保存失败', err)
+        self.assertEqual(_job_dirs(), before)
 
     def test_stream_input_is_written_chunked(self):
         """FileStorage.stream 走分块写盘，内容与字节数一致。"""
@@ -142,8 +163,8 @@ class JobLifecycleTest(unittest.TestCase):
         resp = client.get('/pdf_translate/download/nope/x.pdf')
         self.assertEqual(resp.status_code, 302)
 
-    def test_prune_removes_oldest_job_and_directory(self):
-        oldest = support.register_fake_job()
+    def test_prune_removes_oldest_finished_job_and_directory(self):
+        oldest = support.register_fake_job()          # status=done
         oldest_dir = jobs.job_dir(oldest)
         self.assertTrue(oldest_dir.is_dir())
         try:
@@ -157,12 +178,85 @@ class JobLifecycleTest(unittest.TestCase):
                         'created_ts': time.time(), 'created_label': '', 'model': 'mock',
                         'mock': True,
                     }
-                jobs._prune()
+                stale = jobs._prune()
+            self.assertTrue(stale, '_prune 应返回待删目录，删除移到锁外')
+            jobs._remove_dirs(stale)
             self.assertIsNone(jobs.get_job(oldest))
             self.assertFalse(oldest_dir.exists())
         finally:
             with jobs._lock:
                 jobs._jobs.clear()
+
+    def _register(self, status: str, created_ts: float, with_dir: bool = True):
+        jid = 'prune-' + uuid.uuid4().hex[:8]
+        workdir = jobs.WORK_ROOT / jid
+        if with_dir:
+            (workdir / 'out').mkdir(parents=True, exist_ok=True)
+        with jobs._lock:
+            jobs._jobs[jid] = {
+                'id': jid, 'workdir': str(workdir), 'status': status,
+                'progress': 0, 'done_pages': 0, 'total_pages': 0, 'logs': [],
+                'files': [], 'outputs': [], 'error': '', 'started': 0.0,
+                'created_ts': created_ts, 'created_label': '', 'model': 'mock',
+                'mock': True,
+            }
+        return jid, workdir
+
+    def test_running_and_queued_jobs_are_never_pruned(self):
+        """运行中任务一定最旧；按数量淘汰会删掉正在用的目录（B-3）。"""
+        now = time.time()
+        running, running_dir = self._register('running', now - 1000)
+        queued, queued_dir = self._register('queued', now - 900)
+        try:
+            for i in range(jobs.MAX_JOBS_KEPT):
+                self._register('done', now + i)
+            with jobs._lock:
+                stale = jobs._prune()
+            jobs._remove_dirs(stale)
+            self.assertIsNotNone(jobs.get_job(running))
+            self.assertIsNotNone(jobs.get_job(queued))
+            self.assertTrue(running_dir.is_dir())
+            self.assertTrue(queued_dir.is_dir())
+        finally:
+            with jobs._lock:
+                jobs._jobs.clear()
+            shutil.rmtree(running_dir, ignore_errors=True)
+            shutil.rmtree(queued_dir, ignore_errors=True)
+
+    def test_finished_job_is_evicted_to_admit_new_one(self):
+        """恰好满 40 条时淘汰最旧完成态，而不是把新任务拒之门外。"""
+        now = time.time()
+        oldest, _ = self._register('done', now - 100, with_dir=False)
+        for i in range(jobs.MAX_JOBS_KEPT - 1):
+            self._register('done', now + i, with_dir=False)
+        job_id = None
+        try:
+            job_id, err = jobs.create_job(
+                files=[('e.pdf', support.make_sample_pdf())],
+                model_id='qwen', mock=True, want_html=False, want_md=False,
+            )
+            self.assertIsNone(err)
+            self.assertIsNone(jobs.get_job(oldest))
+            self.assertEqual(len(jobs._jobs), jobs.MAX_JOBS_KEPT)
+            _wait(job_id)
+        finally:
+            if job_id:
+                support.cleanup_job(job_id)
+            with jobs._lock:
+                jobs._jobs.clear()
+
+    def test_limit_rejects_new_job_when_all_are_active(self):
+        """达到上限且无可淘汰项时明确拒绝，不静默丢任务（B-3）。"""
+        now = time.time()
+        for i in range(jobs.MAX_JOBS_TOTAL):
+            self._register('running', now + i, with_dir=False)
+        before = _job_dirs()
+        with self.assertRaises(jobs.JobLimitReached):
+            jobs.create_job(files=[('a.pdf', b'%PDF-1.4')], model_id='qwen', mock=True)
+        self.assertEqual(_job_dirs(), before, '拒绝时不应创建目录')
+        self.assertEqual(len(jobs._jobs), jobs.MAX_JOBS_TOTAL)
+        with jobs._lock:
+            jobs._jobs.clear()
 
 
 class UploadRouteTest(unittest.TestCase):
@@ -172,6 +266,19 @@ class UploadRouteTest(unittest.TestCase):
 
     def setUp(self):
         support.clear_jobs()
+
+    def test_job_limit_returns_503(self):
+        from unittest.mock import patch
+        with patch.object(jobs, 'create_job',
+                          side_effect=jobs.JobLimitReached('翻译任务过多（上限 40 个）')):
+            resp = self.client.post(
+                '/pdf_translate',
+                data={'files': (io.BytesIO(b'%PDF-1.4'), 'a.pdf'),
+                      'model': 'qwen', 'mock': 'on'},
+                content_type='multipart/form-data',
+            )
+        self.assertEqual(resp.status_code, 503)
+        self.assertIn('翻译任务过多', resp.get_data(as_text=True))
 
     def test_oversized_single_file_returns_413(self):
         import new_main
