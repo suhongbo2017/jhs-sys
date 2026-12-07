@@ -44,18 +44,29 @@ class DbFailureVisibilityTest(unittest.TestCase):
         self.assertNotIn('10.0.0.1', body)
 
     def test_failure_written_to_app_log(self):
-        log_path = os.path.join(support.ROOT, 'logs', 'app.log')
-        logging.disable(logging.NOTSET)  # support.py 默认静音，这里要真的落盘
-        try:
-            with support.patch_connection(), \
-                 patch.object(server_connect, 'query_SEord',
-                              side_effect=server_connect.QueryError('JHS9876543 库不可达')):
-                self.client.post('/yunHaiPrint', data={'inputEntry': 'JHS9876543'})
-        finally:
-            logging.disable(logging.CRITICAL)
-        self.assertTrue(os.path.isfile(log_path), f'未生成日志文件: {log_path}')
-        with open(log_path, encoding='utf-8', errors='replace') as f:
-            tail = f.read()[-20000:]
+        """traceback 要落盘（单号+异常），但不碰生产目录 logs/app.log。"""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, 'app.log')
+            root = logging.getLogger()
+            old_handlers = root.handlers[:]
+            file_handler = logging.FileHandler(log_path, encoding='utf-8')
+            file_handler.setFormatter(logging.Formatter(
+                '%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+            root.handlers = [file_handler]
+            logging.disable(logging.NOTSET)  # support.py 默认静音，这里要真的落盘
+            try:
+                with support.patch_connection(), \
+                     patch.object(server_connect, 'query_SEord',
+                                  side_effect=server_connect.QueryError('JHS9876543 库不可达')):
+                    self.client.post('/yunHaiPrint', data={'inputEntry': 'JHS9876543'})
+            finally:
+                logging.disable(logging.CRITICAL)
+                root.handlers = old_handlers
+                file_handler.close()
+            self.assertTrue(os.path.isfile(log_path), f'未生成日志文件: {log_path}')
+            with open(log_path, encoding='utf-8', errors='replace') as f:
+                tail = f.read()[-20000:]
         self.assertIn('JHS9876543', tail)
         self.assertIn('QueryError', tail)
 

@@ -61,9 +61,10 @@ manage.bat                              # PM2 菜单（1 启动 / 5 日志）
 ## 4. 目录结构与职责
 
 ```
-new_main.py               # ★ 应用唯一入口：应用工厂、全部路由、打印模板统一处理、.env 加载
+new_main.py               # ★ 应用唯一入口：应用工厂、全部路由、打印模板统一处理
+env_boot.py               # ★ 最先导入：加载 .env（必须早于 server_connect 的导入期配置）
 server_connect.py         # ★ 数据层：连接、ENTRY_CONFIGS（codeName 驱动）、物料查询
-pdf_translate_jobs.py     # ★ PDF 翻译后台任务（内存任务表 + 线程 + 产物扫描）
+pdf_translate_jobs.py     # ★ PDF 翻译后台任务（内存任务表 + ThreadPoolExecutor(4) + 产物扫描）
 pdftranslate/             #  vendored PDF 翻译引擎（pipeline/vision/build/build_html/render/snap/textlayer/split/models…）
 models.json               #  视觉模型注册表（qwen/gemini/openai/glm），可增删
 templates/
@@ -113,12 +114,12 @@ HANDOVER.md（人类） AGENTS.md（本文件）
 ```
 
 ### 5.2 物料查询
-`POST /queryMaterial` → `process_material_query`（支持 `名/规格` 双条件）→ `server_connect.queryMaterial|LSMqueryMaterial` → `render_template(..., datas=df.iterrows())`；无结果时传 `message=`（**不用 flash**，见 §12）。
+`POST /queryMaterial` → `process_material_query`（支持 `名/规格` 双条件；**两个条件都下推 SQL**，同一 `TOP 500` + `ORDER BY FItemID`，不在 pandas 里二次过滤）→ `server_connect.queryMaterial|LSMqueryMaterial` → `render_template(..., datas=df.iterrows())`；无结果时传 `message=`（**不用 flash**，见 §12）。截断提示 `truncated` 基于最终 WHERE 的 COUNT。
 
 ### 5.3 PDF 翻译
 ```
 POST /pdf_translate (multipart, files[])
-  → pdf_translate_jobs.create_job()          校验类型/大小 → 存 uploads/.../in → 起线程
+  → pdf_translate_jobs.create_job()          校验类型/大小/任务名额 → 存 uploads/.../in → 提交 ThreadPoolExecutor(4)
     → pdftranslate.pipeline.run_job(files, Config.from_env(model), Options(...), out_dir, emit, progress)
         每页：文本层路由(auto) → 原生电子版走 translate_text（本地、免费）
                               → 扫描件走 vision.transcribe_page（视觉模型）
@@ -169,7 +170,8 @@ DB_SCHEMA_2019 = f"{database}.dbo"
 DB_SCHEMA_2023 = os.getenv('DB_SCHEMA_2023','AIS20230525154804.dbo')
 ```
 
-- **ODBC 驱动自适应**（勿写死）：候选 `ODBC Driver 18 for SQL Server` → `17` → `SQL Server`（Windows 自带）；命中 18 时自动追加 `TrustServerCertificate=yes;`。连接串各段**必须带结尾分号**（曾因漏分号导致全站 01S00 报错）。
+- **ODBC 驱动自适应**（勿写死）：候选 `ODBC Driver 18 for SQL Server` → `17` → `SQL Server`（Windows 自带）；命中 18 时自动追加 `TrustServerCertificate=yes;`。连接串各段**必须带结尾分号**（曾因漏分号导致全站 01S00 报错）。缺驱动抛 `QueryError`（与连接失败同一文案族）。
+- **连接超时 `DB_TIMEOUT`**（秒，默认 2，`DEFAULT_DB_TIMEOUT_S`）：非法/非正值回退默认并记 WARNING（`.env` 手写错误不能导入期崩）。DSN 强制 TCP `SERVER=host,1433`（已带端口/命名实例原样使用）；不指定端口时 Driver 18 先试 Named Pipes，静默丢包主机实测 45s+ 且超时不生效。TCP 下双次登录尝试，墙钟≈2×。
 - **无连接池**：`get_connection()` 每次新建，`with` 块管理。多单号会 N 次连接（已知性能点，优化方向见 §13）。
 - **SQL 全部参数化**，禁止字符串拼接用户输入。
 - **codeName 语义**（`ENTRY_CONFIGS`）：1 云海聚合 / 2 金力含批次号 / 3 客户单号+数值转换 / 4 千骥规格拼接聚合 / 5、6 同泰盈+丰正昌（数值转换）。新增客户＝新增 EntryConfig 项 + `_PRINT_ROUTES` 行 + 模板。
@@ -257,7 +259,7 @@ body
 - **引擎**：`pdftranslate/`（vendored 自 `D:\PI\pdftranslate`，上游 commit `fbab977`）。纯 stdlib + pymupdf + pillow，通过 OpenAI 兼容的视觉大模型 HTTP 接口工作。
 - **模型注册表**：`models.json`（id/label/base_url/model/key_env/proxy/note），默认 `qwen`（`qwen3-vl-plus`，国内直连）。可选 `gemini` / `openai` / `glm`。Key 在 `.env`：`DASHSCOPE_API_KEY` / `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ZHIPU_API_KEY`。
 - **可调参数**：`pages`（如 `1-3,5`）、`dpi`(200–400)、`text_layer`(auto/always/never)、输出类型三选（pdf/html/md）、`mock`（演练模式：不调模型、不花钱）。
-- **任务生命周期**（`pdf_translate_jobs.py`）：`_jobs` 内存 dict（最多留 40 个，超出按时间淘汰并删目录）；状态 `queued→running→done|failed`；产物落 `uploads/pdf_translate/<job_id>/out/`。**重启服务即丢失任务列表**（文件仍在磁盘）。
+- **任务生命周期**（`pdf_translate_jobs.py`）：`_jobs` 内存 dict；`ThreadPoolExecutor(4)` 排队执行（不再每次上传起线程）；内存保留上限 40：只淘汰最旧的 `done/failed`，`queued/running` 永不淘汰（目录删除在释放锁后），全满且无可淘汰时 `create_job` 抛 `JobLimitReached` → 路由 503；状态 `queued→running→done|failed`；产物落 `uploads/pdf_translate/<job_id>/out/`。**重启服务即丢失任务列表**（文件仍在磁盘）。多 worker 会让任务与轮询落到不同进程（见 §14），必须单 worker。
 - **成本**：视觉模型 0.01–0.03 元/页；原生电子版 PDF 经文本层路由通常零调用。**调试 UI/流程一律用 mock 模式**，不要花用户的钱。
 - **安全**：类型白名单、单文件 ≤80MB、应用 `MAX_CONTENT_LENGTH=100MB`、下载做了 `resolve()` + 前缀校验防路径穿越。
 - **已知限制**：无文本层的扫描件用模型 bbox，覆盖式 HTML 可能错位；跨页表格会散；手写体逐页质量不一。
@@ -268,7 +270,7 @@ body
 
 ### 11.0 一键测试套件（改完首选）
 ```bash
-.venv/Scripts/python.exe -m unittest discover -s tests -t . -v   # 44 例，约 4s，不连库不花钱
+.venv/Scripts/python.exe -m unittest discover -s tests -t . -v   # 90 例（3 例活库默认跳过），约 14s，不连库不花钱
 ```
 覆盖：全路由 200 / 打印各分支 / 数据层纯逻辑 / PDF 上传与 mock 全流程 / 无外网 CDN。
 明细与扩展约定见 `tests/README.md`；真连库用例需 `RUN_LIVE_DB=1`。
@@ -318,7 +320,7 @@ print(df.shape, sc.queryMaterial('240').shape, sc.LSMqueryMaterial('胶').shape)
 | 4 | **don't `pd.concat([])`** | `process_delivery_data` 已加"全空则提前 return"守卫；新增类似逻辑要照做，否则单号不存在就 500 |
 | 5 | **flash 不渲染的坑** | 若新建/复制 base.html，务必保留 `get_flashed_messages()` 区块，否则所有 `flash()` 静默失效 |
 | 6 | **旧日志是 GBK** | `logs/app.log.gbk-bak-*` 为历史 GBK，按 UTF-8 读会解码失败；新日志已 UTF-8（RotatingFileHandler encoding） |
-| 7 | **`.env` 不入库但要加载** | `.env` 在 `.gitignore`；加载方式是 `new_main._load_env_file()`（零依赖，`setdefault` 语义，不覆盖已有环境变量） |
+| 7 | **`.env` 不入库但要加载** | `.env` 在 `.gitignore`；由 `env_boot.py` 在模块导入时加载（零依赖、`setdefault` 语义、不覆盖已有环境变量）。`new_main`/`server_connect` 都在最顶部 `import env_boot`，**顺序不能动**：`server_connect` 导入期就固化 DB 配置。测试/部署可用 `JHS_ENV_FILE` 指定路径 |
 | 8 | **两份项目副本** | `C:\Users\Administrator\pi-cwd-20260603\system` 是 2026-05 旧快照（停在 `bc387a9`），**不要在那份上改**；以 `D:\VSCODE\PYTHON3\system` 为准 |
 | 9 | **密码已进 git 历史** | `server_connect.py` 默认密码 + `DATABASE_CONNECTION.md` 明文。业务决策"内网不改"，但仓库若公开必须轮换 |
 | 10 | **不要提交** | `.env`、`uploads/`、`logs/`、`__pycache__/`、`*.shot*`、截图、`*.spec` 产出物。`logs/app.log` 与 `*.pyc` 已 `git rm --cached` |
@@ -363,7 +365,7 @@ print(df.shape, sc.queryMaterial('240').shape, sc.LSMqueryMaterial('胶').shape)
 | 保存进程列表（开机自启基础） | `pm2 save`（菜单 7） |
 | 注册 Windows 服务（真开机自启） | 管理员执行 `pm2-startup` 后 `pm2 save` |
 | 生产端口 | 8080（Waitress）；开发 5000（Flask debug） |
-| Linux 生产 | `gunicorn -c gunicorn.conf.py wsgi:application` |
+| Linux 生产 | `gunicorn -c gunicorn.conf.py wsgi:application`（**必须单 worker**：PDF 任务状态在进程内存，见 §10） |
 | Docker | `docker compose up -d --build`（需 `.env`；镜像用 msodbcsql18 + `pip install .`） |
 | 单文件打包 | `pyinstaller --name wsgi --onefile --windowed --add-data "static;static" --add-data "templates;templates" wsgi.py` |
 | 日志 | `logs/app.log`（UTF-8，10MB×5）；`pm2 logs jhs-system` |
@@ -376,8 +378,9 @@ print(df.shape, sc.queryMaterial('240').shape, sc.LSMqueryMaterial('胶').shape)
 1. `46292bf` P0/P1 修复：空单号 500、qrcode XSS、异常信息不外泄、日志 UTF-8、CDN 本地化、依赖统一、Docker 驱动、`.env` 加载、Git 卫生
 2. `e08a288` UI 视觉系统重构 `theme.css` + app-shell + 带文字侧栏 + 各页重做 + include→extends
 3. `a4af570` / `7a4c2e6` PDF 翻译接入（替换 DeepLX）、`manage.bat` 环境自检与 PM2 自动安装
-4. （本次）`tests/` 自动化测试套件落地（47 例，stdlib unittest，不连库不花钱；真连库 3 例需 `RUN_LIVE_DB=1`，已用 JHS0282102 验证 6 个 codeName 全通）；修多条件物料查询把用户输入当正则（`20*` 误匹配、`(` 抛错）、第二个条件补上代码列、单号/查询条件空格容错、超限上传走中文 413 页、`_query_entry` 行号列真正叫 `ID`
+4. （本次）`tests/` 自动化测试套件落地（当前 90 例，stdlib unittest，不连库不花钱；真连库 3 例需 `RUN_LIVE_DB=1`，已用 JHS0282102 验证 6 个 codeName 全通）；修多条件物料查询把用户输入当正则（`20*` 误匹配、`(` 抛错）、第二个条件补上代码列、单号/查询条件空格容错、超限上传走中文 413 页、`_query_entry` 行号列真正叫 `ID`
 5. （本次）删除 6 个无引用死模板：`5s.html`、`2024-01-02.html`、`Scheduled_Tasks.html`、`query_seorder.html`、`qianJi222.html`、`testNav.html`
+6. （PR #1 评审修复）物料两条件下推 SQL + `ORDER BY FItemID`；`.env` 改由 `env_boot` 最先加载、默认口令告警按实际值；PDF 任务只淘汰 `done/failed`、锁外删目录、满员 503；DSN 强制 TCP 1433；缺驱动 `QueryError`、非法 `DB_TIMEOUT` 回退、上传失败清理目录
 
 **待办（按优先级）**
 1. `C:\Users\Administrator\pi-cwd-20260603\system` 旧副本确认并清理，避免"改了不生效"
