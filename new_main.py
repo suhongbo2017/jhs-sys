@@ -1,4 +1,6 @@
 # 导入所需的库
+# 必须最先导入：server_connect 在导入期固化 DB 配置，.env 要在此之前生效
+import env_boot
 import logging
 from logging.handlers import RotatingFileHandler
 from flask import (Flask, render_template, request, flash, send_from_directory,
@@ -19,24 +21,8 @@ log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
 os.makedirs(log_dir, exist_ok=True)
 
 
-def _load_env_file(path: str = None) -> None:
-    """零依赖加载 .env（不覆盖已存在的环境变量）。替代 python-dotenv。"""
-    if path is None:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
-    if not os.path.isfile(path):
-        return
-    with open(path, encoding='utf-8-sig') as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith('#') or '=' not in line:
-                continue
-            key, _, value = line.partition('=')
-            key, value = key.strip(), value.strip().strip("'\"")
-            if key and key not in os.environ:
-                os.environ[key] = value
-
-
-_load_env_file()
+# 兼容旧调用点/测试：实现已移到 env_boot（必须早于 server_connect 导入执行）
+_load_env_file = env_boot.load_env_file
 
 # 创建日志处理器
 log_file = os.path.join(log_dir, 'app.log')
@@ -298,27 +284,19 @@ def zhidongli():
 
 # 物料查询处理函数
 def process_material_query(q_data: str, query_func) -> Tuple[Optional[pd.DataFrame], str]:
+    """解析“条件1/条件2”，两个条件都交给数据层在 SQL 里过滤。
+
+    不能先用第一个条件取 TOP 500 再在 pandas 里过滤第二个条件：
+    精确代码若落在被截断的行之外，会误报“未查询到数据”（评审 B-1）。
+    截断提示也由数据层基于最终结果集给出（attrs['truncated']）。
+    """
     q_data = (q_data or '').strip()
     if '/' in q_data:
         conditions = [c.strip() for c in q_data.split('/')]
         if len(conditions) != 2 or not all(conditions):
             raise ValueError("查询格式错误：请使用'/'分隔两个查询条件")
-            
-        datas = query_func(conditions[0])
-        if datas.empty:
-            return pd.DataFrame(), "多条件查询" # 返回空 DataFrame
-        
-        # regex=False：用户输入按字面量匹配，避免 "20*"、"(" 之类被当正则（误匹配或抛错）
-        # 第二个条件与页面文案对齐：名称 / 规格 / 代码（旧代码只比名称与规格，搜代码会查不到）
-        pattern = conditions[1]
-        mask = pd.Series(False, index=datas.index)
-        for col in ('物料名称', '规格型号', '物料代码', '短代码'):
-            if col in datas.columns:
-                mask |= datas[col].astype(str).str.contains(pattern, na=False, regex=False)
-        result = datas.loc[mask]
-        return result, "多条件查询"
-    else:
-        return query_func(q_data), "单条件查询"
+        return query_func(conditions[0], conditions[1]), "多条件查询"
+    return query_func(q_data), "单条件查询"
 
 @app.route('/queryMaterial', methods=['GET', 'POST'])
 @handle_errors
@@ -438,6 +416,13 @@ def pdf_translate():
         except pdf_translate_jobs.UploadTooLarge as e:
             logger.warning(f'上传超限，已中止: {e}')
             return render_template('error.html', error=str(e)), 413
+        except pdf_translate_jobs.JobLimitReached as e:
+            logger.warning(f'任务数已满，拒绝新任务: {e}')
+            flash(str(e), 'warning')
+            return render_template('pdf_translate.html',
+                                   models=pdf_translate_jobs.available_models(),
+                                   default_model=pdf_translate_jobs.default_model(),
+                                   jobs=pdf_translate_jobs.list_jobs()), 503
         if err:
             flash(err, 'warning')
             return render_template('pdf_translate.html',

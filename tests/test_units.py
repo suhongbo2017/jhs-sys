@@ -121,68 +121,34 @@ class ProcessMaterialQueryTest(unittest.TestCase):
         self.assertEqual(kind, '单条件查询')
         self.assertEqual(len(result), 2)
 
-    def test_two_conditions_filter_name_or_spec(self):
-        df = pd.DataFrame({
-            '物料名称': ['PET膜', '铝箔', 'PET膜'],
-            '规格型号': ['10*200', '12*300', '20*400'],
-            '物料代码': ['M1', 'M2', 'M3'],
-            '短代码': ['S1', 'S2', 'S3'],
-        })
+    def test_two_conditions_are_passed_to_query_func(self):
+        """两个条件都下推到数据层：不在 pandas 里二次过滤（评审 B-1）。"""
+        seen = []
 
-        result, kind = new_main.process_material_query('PET/20*', lambda q: df)
+        def fake(q, extra=None):
+            seen.append((q, extra))
+            return support.sample_material_df()
+
+        result, kind = new_main.process_material_query('PET/20*', fake)
         self.assertEqual(kind, '多条件查询')
-        self.assertEqual(len(result), 1)
-        self.assertEqual(result.iloc[0]['规格型号'], '20*400')
-
-    def test_second_condition_also_matches_codes(self):
-        """页面文案是“名称 / 规格 / 代码”，第二个条件要能搜代码。"""
-        df = pd.DataFrame({
-            '物料名称': ['PET膜', 'PET膜'],
-            '规格型号': ['', ''],
-            '物料代码': ['1.1.01.00.001', '1.1.01.00.002'],
-            '短代码': ['001', '002'],
-        })
-        result, _ = new_main.process_material_query('PET/00.002', lambda q: df)
-        self.assertEqual(len(result), 1)
-        self.assertEqual(result.iloc[0]['短代码'], '002')
+        self.assertEqual(seen, [('PET', '20*')])
+        self.assertEqual(len(result), 2)
 
     def test_invalid_format_raises_value_error(self):
         for bad in ['a/b/c', 'a/', '/b', '/']:
             with self.assertRaises(ValueError, msg=bad):
-                new_main.process_material_query(bad, lambda q: support.sample_material_df())
-
-    def test_regex_special_chars_are_literal(self):
-        """“20*”、“(” 这类字符必须按字面量匹配（默认 regex=True 会误匹配/抛错）。"""
-        df = pd.DataFrame({
-            '物料名称': ['PET膜', 'PET膜'],
-            '规格型号': ['10*200', '20*300'],
-        })
-        result, _ = new_main.process_material_query('PET/20*', lambda q: df)
-        self.assertEqual(len(result), 1)
-        self.assertEqual(result.iloc[0]['规格型号'], '20*300')
-
-        result, _ = new_main.process_material_query('PET/(', lambda q: df)
-        self.assertEqual(len(result), 0)
-
-    def test_rows_with_null_cells_do_not_break(self):
-        df = pd.DataFrame({
-            '物料名称': ['PET膜', None],
-            '规格型号': [None, '10*200'],
-            '物料代码': [None, 'M2'],
-            '短代码': [None, 'S2'],
-        })
-        result, _ = new_main.process_material_query('PET/PET', lambda q: df)
-        self.assertEqual(len(result), 1)
+                new_main.process_material_query(
+                    bad, lambda q, extra=None: support.sample_material_df())
 
     def test_conditions_are_stripped(self):
         seen = []
 
-        def fake(q):
-            seen.append(q)
+        def fake(q, extra=None):
+            seen.append((q, extra))
             return support.sample_material_df()
 
         new_main.process_material_query('  PET / 10*  ', fake)
-        self.assertEqual(seen, ['PET'])
+        self.assertEqual(seen, [('PET', '10*')])
 
 
 class AllowedFileTest(unittest.TestCase):
