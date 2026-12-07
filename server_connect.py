@@ -1,5 +1,8 @@
 '''金蝶数据库查询模块：送货单表头/表体查询、物料查询'''
 
+# .env 必须先于下面的配置常量加载（Windows/PM2 直接运行时唯一的免导出配置入口）
+import env_boot  # noqa: F401
+
 import pyodbc
 import pandas as pd
 import os
@@ -34,8 +37,22 @@ DEFAULT_DB_TIMEOUT_S = 2
 
 
 def _db_timeout() -> int:
-    """当前生效的连接超时：环境变量 DB_TIMEOUT 优先，否则用默认值。"""
-    return int(os.getenv('DB_TIMEOUT', str(DEFAULT_DB_TIMEOUT_S)))
+    """当前生效的连接超时：环境变量 DB_TIMEOUT 优先，否则用默认值。
+
+    .env 是手写文件，非法值不能让应用在导入期崩掉；回退默认并告警。
+    """
+    raw = os.getenv('DB_TIMEOUT')
+    if raw is None or not raw.strip():
+        return DEFAULT_DB_TIMEOUT_S
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning('DB_TIMEOUT=%r 不是整数，回退默认 %ss', raw, DEFAULT_DB_TIMEOUT_S)
+        return DEFAULT_DB_TIMEOUT_S
+    if value <= 0:
+        logger.warning('DB_TIMEOUT=%r 必须为正整数，回退默认 %ss', raw, DEFAULT_DB_TIMEOUT_S)
+        return DEFAULT_DB_TIMEOUT_S
+    return value
 
 
 DB_TIMEOUT_S = _db_timeout()
@@ -54,7 +71,7 @@ def warn_if_default_password() -> bool:
     由 create_app() 在日志 handler 挂好之后调用，告警才会进 logs/app.log；
     模块导入期调用会落到 stderr。
     """
-    if os.getenv('DB_PASSWORD'):
+    if password != DEFAULT_PASSWORD:
         return False
     logger.warning('DB_PASSWORD 未设置，正在使用代码内默认口令，请在 .env 配置')
     return True
@@ -84,12 +101,26 @@ def _resolve_driver() -> str:
     available = pyodbc.drivers()
     driver = next((d for d in _ODBC_CANDIDATES if d in available), None)
     if driver is None:
-        raise RuntimeError(
+        raise QueryError(
             f'未找到 SQL Server ODBC 驱动，本机已安装: {available or "无"}。'
             f'候选: {_ODBC_CANDIDATES}'
         )
     _driver_name = driver
     return driver
+
+
+def _dsn_server(server_name: str) -> str:
+    """强制 TCP 端口。
+
+    不写端口时 ODBC Driver 18 会先尝试 Named Pipes，该阶段不受登录超时约束：
+    对静默丢包的主机要干等 45s+（实测），DB_TIMEOUT 形同虚设。
+
+    已带端口（`host,1433`）或命名实例（`host\\SQLEXPRESS`）的原样使用：
+    实例的端口由 SQL Browser 协商，不能硬写 1433。
+    """
+    if ',' in server_name or '\\' in server_name:
+        return server_name
+    return f'{server_name},1433'
 
 
 def get_connection():
@@ -102,7 +133,7 @@ def get_connection():
 
     parts = [
         f'DRIVER={{{driver}}};',
-        f'SERVER={server};DATABASE={database};',
+        f'SERVER={_dsn_server(server)};DATABASE={database};',
         f'UID={username};PWD={password};',
     ]
     if '18' in driver:
@@ -248,9 +279,9 @@ def query_SEord(params: str, code_name: int, conn=None) -> pd.DataFrame:
     不传则自建并在返回前关闭。连接/执行失败抛 QueryError。
     """
     own_conn = conn is None
-    if own_conn:
-        conn = get_connection()
     try:
+        if own_conn:
+            conn = get_connection()
         cursor = conn.cursor()
         cursor.execute(
             f"SELECT {', '.join(COLUMNS_SEOUTSTOCK)} "
@@ -269,7 +300,7 @@ def query_SEord(params: str, code_name: int, conn=None) -> pd.DataFrame:
         # 连接/执行/取数失败不等于“查不到”：上抛 QueryError，由路由按 5xx 处理
         raise QueryError(f'query_SEord 失败 (单号={params}, code={code_name}): {e}') from e
     finally:
-        if own_conn:
+        if own_conn and conn is not None:
             conn.close()
 
 
@@ -277,32 +308,44 @@ def query_SEord(params: str, code_name: int, conn=None) -> pd.DataFrame:
 MATERIAL_LIMIT = 500  # 单次物料查询最多返回行数；超出时页面提示“仅显示前 500 条”
 
 
-def _query_material(params: str, schema: str) -> pd.DataFrame:
+def _query_material(params: str, schema: str, extra: str = None) -> pd.DataFrame:
     """通用物料查询，schema 参数区分不同数据库。
 
-    最多返回 MATERIAL_LIMIT 行；若被截断，df.attrs['truncated'] = True 供页面提示。
-    判定只在“拿满 500 行”时补一次 COUNT，既不会把恰好 500 条误判成截断，
-    也不必每次查询都多跑一条聚合。
+    两个关键词（页面上的“条件1/条件2”）都下推到 SQL 的同一个 WHERE，
+    再统一 TOP 截断：否则第二个条件只能在被截断的 500 行里过滤，
+    精确代码落在截断范围外时页面会误报“未查询到数据”。
+
+    ORDER BY FItemID 固定截断集合，避免同样的查询两次返回不同行。
+    最多返回 MATERIAL_LIMIT 行；若被截断，df.attrs['truncated'] = True 供页面提示，
+    判定基于最终 WHERE 的总数，而不是第一个条件。
     """
-    like_param = f'%{params}%'
+    conds, args = [], []
+    for keyword in (params, extra):
+        if keyword is None:
+            continue
+        like_param = f'%{keyword}%'
+        conds.append('(t1.FNAME LIKE ? OR t1.FModel LIKE ? OR t1.FNumber LIKE ?)')
+        args.extend([like_param] * 3)
+    where = ' AND '.join(conds)
+
     base_sql = f"""
         FROM {schema}.t_ICItemCore t1
         JOIN {schema}.t_ICItemBase t2 ON t1.FItemID = t2.FItemID
         JOIN {schema}.t_MeasureUnit t3 ON t2.FUnitID = t3.FMeasureUnitID
-        WHERE t1.FNAME LIKE ? OR t1.FModel LIKE ? OR t1.FNumber LIKE ?
+        WHERE {where}
     """
     sql = ('SELECT TOP ' + str(MATERIAL_LIMIT) +
            ' t1.FName, t1.FModel, t1.FNumber, t1.FShortNumber, t1.FItemID, '
-           't3.FName AS FUnitName' + base_sql)
+           't3.FName AS FUnitName' + base_sql + ' ORDER BY t1.FItemID')
     count_sql = 'SELECT COUNT(*)' + base_sql
     try:
         conn = get_connection()
         try:
             cursor = conn.cursor()
-            cursor.execute(sql, like_param, like_param, like_param)
+            cursor.execute(sql, *args)
             rows = cursor.fetchall()
             if not rows:
-                logger.warning(f'物料查询结果为空: {params}')
+                logger.warning(f'物料查询结果为空: {params!r} extra={extra!r}')
                 empty = pd.DataFrame()
                 empty.attrs['truncated'] = False
                 return empty
@@ -311,13 +354,14 @@ def _query_material(params: str, schema: str) -> pd.DataFrame:
             df = pd.DataFrame.from_records(rows, columns=columns)
             truncated = False
             if len(rows) >= MATERIAL_LIMIT:
-                cursor.execute(count_sql, like_param, like_param, like_param)
+                cursor.execute(count_sql, *args)
                 hit = cursor.fetchone()
                 total = int(hit[0] or 0) if hit else 0
                 truncated = total > len(rows)
                 if truncated:
                     logger.warning(
-                        f'物料查询命中 {total} 条，仅返回前 {MATERIAL_LIMIT} 条: {params}'
+                        f'物料查询命中 {total} 条，仅返回前 {MATERIAL_LIMIT} 条: '
+                        f'{params!r} extra={extra!r}'
                     )
             df.attrs['truncated'] = truncated
             df.attrs['limit'] = MATERIAL_LIMIT
@@ -328,17 +372,17 @@ def _query_material(params: str, schema: str) -> pd.DataFrame:
         raise
     except Exception as e:
         # 同 query_SEord：故障上抛，空结果仍返回空 DataFrame
-        raise QueryError(f'物料查询失败 (schema={schema}, 关键词={params}): {e}') from e
+        raise QueryError(f'物料查询失败 (schema={schema}, 关键词={params!r}, extra={extra!r}): {e}') from e
 
 
-def queryMaterial(params: str) -> pd.DataFrame:
-    """查询 2019 数据库物料"""
-    return _query_material(params, DB_SCHEMA_2019)
+def queryMaterial(params: str, extra: str = None) -> pd.DataFrame:
+    """查询 2019 数据库物料（extra 为多条件查询的第二个关键词）"""
+    return _query_material(params, DB_SCHEMA_2019, extra)
 
 
-def LSMqueryMaterial(params: str) -> pd.DataFrame:
-    """查询 2023 数据库物料"""
-    return _query_material(params, DB_SCHEMA_2023)
+def LSMqueryMaterial(params: str, extra: str = None) -> pd.DataFrame:
+    """查询 2023 数据库物料（extra 为多条件查询的第二个关键词）"""
+    return _query_material(params, DB_SCHEMA_2023, extra)
 
 
 # ===== 主函数（测试用）=====

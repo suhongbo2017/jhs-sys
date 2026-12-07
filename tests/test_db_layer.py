@@ -47,6 +47,31 @@ class GetConnectionTest(unittest.TestCase):
                 server_connect.get_connection()
         self.assertIn('连接超时', str(ctx.exception))
 
+    def test_missing_driver_raises_query_error(self):
+        """缺驱动与“连不上”走同一种 QueryError 文案族（S-1）。"""
+        with patch.object(server_connect.pyodbc, 'drivers', return_value=[]):
+            with self.assertRaises(server_connect.QueryError) as ctx:
+                server_connect.get_connection()
+        self.assertIn('ODBC 驱动', str(ctx.exception))
+
+    def test_dsn_forces_tcp_1433(self):
+        """不写端口时 Driver 18 会先试 Named Pipes 且绕过登录超时（B-4）。"""
+        with patch.object(server_connect, 'server', 'dbhost'), \
+             patch.object(server_connect.pyodbc, 'drivers', return_value=[DRIVER]), \
+             patch.object(server_connect.pyodbc, 'connect', return_value=MagicMock()) as connect:
+            server_connect.get_connection()
+        self.assertIn('SERVER=dbhost,1433;', connect.call_args[0][0])
+
+    def test_dsn_keeps_explicit_port_and_instance(self):
+        for host, expected in [('dbhost,1444', 'SERVER=dbhost,1444;'),
+                               ('dbhost\\SQLEXPRESS', 'SERVER=dbhost\\SQLEXPRESS;')]:
+            with patch.object(server_connect, 'server', host), \
+                 patch.object(server_connect.pyodbc, 'drivers', return_value=[DRIVER]), \
+                 patch.object(server_connect.pyodbc, 'connect',
+                              return_value=MagicMock()) as connect:
+                server_connect.get_connection()
+            self.assertIn(expected, connect.call_args[0][0])
+
     def test_missing_password_only_warns(self):
         conn = MagicMock()
         with patch.dict(os.environ, {'DB_PASSWORD': ''}), \
@@ -73,6 +98,21 @@ class TimeoutDefaultTest(unittest.TestCase):
     def test_env_overrides_default(self):
         with patch.dict(os.environ, {'DB_TIMEOUT': '7'}):
             self.assertEqual(server_connect._db_timeout(), 7)
+
+    def test_invalid_env_falls_back_with_warning(self):
+        """DB_TIMEOUT=abc 不能让应用导入期崩（S-2）。"""
+        logging.disable(logging.NOTSET)
+        try:
+            with patch.dict(os.environ, {'DB_TIMEOUT': 'abc'}):
+                with self.assertLogs(server_connect.logger, level='WARNING') as logs:
+                    self.assertEqual(server_connect._db_timeout(), 2)
+        finally:
+            logging.disable(logging.CRITICAL)
+        self.assertIn('DB_TIMEOUT', logs.output[0])
+
+    def test_non_positive_env_falls_back(self):
+        with patch.dict(os.environ, {'DB_TIMEOUT': '0'}):
+            self.assertEqual(server_connect._db_timeout(), 2)
 
 
 def _entry_rows():
@@ -145,6 +185,85 @@ class MaterialLimitTest(unittest.TestCase):
         df, cursor = self._query([('料', '10*20', 'M1', 'S1', 1, 'PCS')])
         self.assertFalse(df.attrs['truncated'])
         self.assertEqual(cursor.execute.call_count, 1)
+
+
+class _FakeMaterialCursor:
+    """按 SQL 语义执行 LIKE 过滤 + FItemID 排序 + TOP 的假游标。
+
+    只认本模块生成的查询形状：每个条件 3 个参数（名称/规格/代码）。
+    """
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.queries = []
+        self._result = []
+        self._one = None
+
+    def execute(self, sql, *args):
+        self.queries.append((sql, args))
+        groups = sql.count('(t1.FNAME LIKE ?')
+        predicates = [args[i * 3:(i + 1) * 3] for i in range(groups)]
+
+        def matches(row):
+            values = (row[0], row[1], row[2])
+            return all(
+                any(str(p).strip('%') in str(v) for p, v in zip(group, values))
+                for group in predicates
+            )
+
+        hit = [r for r in self.rows if matches(r)]
+        if 'COUNT(*)' in sql:
+            self._one = (len(hit),)
+            self._result = []
+        else:
+            hit.sort(key=lambda r: r[4])
+            self._result = hit[:server_connect.MATERIAL_LIMIT]
+
+    def fetchall(self):
+        return self._result
+
+    def fetchone(self):
+        return self._one
+
+
+class MaterialTwoConditionTest(unittest.TestCase):
+    """B-1：第二个条件必须和第一个条件一起下推，不能先截断再过滤。"""
+
+    def setUp(self):
+        rows = [(f'胶带{i}', '10*20', f'J{i:04d}', f'S{i}', i + 1, 'PCS')
+                for i in range(700)]
+        # 精确代码对应的物料排在最末（FItemID 最大），旧实现的前 500 行里没有它
+        rows[-1] = ('胶带特殊', '20*30', '5.9.00624', 'S699', 21628, 'PCS')
+        self.cursor = _FakeMaterialCursor(rows)
+        conn = MagicMock()
+        conn.cursor.return_value = self.cursor
+        self.patcher = patch.object(server_connect, 'get_connection', return_value=conn)
+        self.patcher.start()
+
+    def tearDown(self):
+        self.patcher.stop()
+
+    def test_second_condition_matches_row_outside_first_500(self):
+        first_only = server_connect.queryMaterial('胶')
+        self.assertEqual(len(first_only), 500)
+        self.assertNotIn(21628, first_only['内码'].tolist())
+
+        df = server_connect.queryMaterial('胶', '5.9.00624')
+        self.assertEqual(len(df), 1)
+        self.assertEqual(int(df.iloc[0]['内码']), 21628)
+
+        sql, params = self.cursor.queries[-1]
+        self.assertIn('AND', sql)
+        self.assertIn('ORDER BY t1.FItemID', sql)
+        self.assertEqual(len(params), 6, '两个条件各 3 个参数，且必须走占位符')
+
+    def test_truncation_reflects_final_result_and_order_is_stable(self):
+        a = server_connect.queryMaterial('胶', 'J')
+        b = server_connect.queryMaterial('胶', 'J')
+        self.assertEqual(len(a), server_connect.MATERIAL_LIMIT)
+        self.assertTrue(a.attrs['truncated'], '700 条最终命中应提示截断')
+        self.assertEqual(a['内码'].tolist(), b['内码'].tolist())
+        self.assertEqual(a['内码'].tolist(), sorted(a['内码'].tolist()))
 
 
 class MaterialPageHintTest(unittest.TestCase):
